@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["clipsync-proto", "clipsyncd", "clipsync-cli"]
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+hex = "0.4"
+mdns-sd = "0.13"
+postcard = { version = "1", features = ["alloc", "use-std"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+spake2 = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[workspace.dependencies.x11rb]
+version = "0.13"
+features = ["xfixes"]
