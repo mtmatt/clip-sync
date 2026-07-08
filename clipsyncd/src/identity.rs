@@ -20,23 +20,32 @@ impl Identity {
     pub fn load_or_generate(path: &Path) -> Result<Self> {
         if path.exists() {
             let secret_bytes = std::fs::read(path)?;
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(&secret_bytes);
+            let bytes: [u8; 32] = secret_bytes.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "identity key file is corrupt: expected 32 bytes, found {}",
+                    secret_bytes.len()
+                )
+            })?;
             Ok(Identity {
                 secret: StaticSecret::from(bytes),
             })
         } else {
             let identity = Identity::generate();
             let secret_bytes = identity.secret_bytes();
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, secret_bytes)?;
+            std::fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
 
+            // Create the file with restrictive permissions atomically so the
+            // secret is never observable with a broader mode.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o600);
-                std::fs::set_permissions(path, perms)?;
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
+            let mut file = options.open(path)?;
+            use std::io::Write;
+            file.write_all(&secret_bytes)?;
 
             Ok(identity)
         }
@@ -94,5 +103,24 @@ mod tests {
         let fp = id.fingerprint();
         assert_eq!(fp.len(), 19); // 16 hex chars + 3 dashes
         assert_eq!(fp.matches('-').count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_created_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        Identity::load_or_generate(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn truncated_key_file_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        std::fs::write(&path, [0u8; 7]).unwrap();
+        assert!(Identity::load_or_generate(&path).is_err());
     }
 }
