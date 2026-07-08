@@ -7,3 +7,6 @@ edition = "2021"
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
