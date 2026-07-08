@@ -74,8 +74,11 @@ Single repo, Cargo workspace:
 
 ## 2. Peer protocol and sync semantics
 
-**Identity.** Each device generates a long-term Ed25519 keypair on first run.
-The device ID is the public key hash, displayed as a short fingerprint.
+**Identity.** Each device generates a long-term X25519 keypair on first run —
+the same key Noise `IK` authenticates with, so one key serves as identity.
+(Amended 2026-07-09 during planning: originally Ed25519, but nothing in the
+protocol signs, so a signing key would be dead weight.) The device ID is the
+public key hash, displayed as a short fingerprint.
 
 **Transport.** Persistent TCP connections between paired devices, secured with
 the Noise protocol, `IK` pattern, using the long-term keys exchanged at pairing
