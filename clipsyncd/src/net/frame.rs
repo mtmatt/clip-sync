@@ -1,6 +1,6 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_FRAME: u32 = 16 * 1024 * 1024;
+pub(crate) const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
     if payload.len() > MAX_FRAME as usize {

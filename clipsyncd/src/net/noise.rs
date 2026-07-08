@@ -1,5 +1,5 @@
 use crate::identity::Identity;
-use crate::net::frame::{read_frame, write_frame};
+use crate::net::frame::{read_frame, write_frame, MAX_FRAME};
 use crate::roster::Roster;
 use anyhow::{anyhow, Context, Result};
 use clipsync_proto::{decode, encode, DeviceId, Message};
@@ -69,6 +69,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SecureChannel<S> {
                 return Err(anyhow!("empty noise transport message"));
             }
             let more_follows = plaintext[0];
+            // Cap total reassembled size (same limit as the frame layer) so
+            // a peer streaming endless more-follows chunks cannot exhaust
+            // receiver memory. Check before appending; drop the partial
+            // buffer on violation.
+            if assembled.len() + (len - 1) > MAX_FRAME as usize {
+                return Err(anyhow!(
+                    "reassembled message exceeds maximum size ({MAX_FRAME} bytes)"
+                ));
+            }
             assembled.extend_from_slice(&plaintext[1..len]);
             if more_follows == 0 {
                 break;
@@ -215,6 +224,37 @@ mod tests {
             tokio::join!(connect(sa, &stranger, b.public()), accept(sb, &b, &empty));
         assert!(res_b.is_err());
         let _ = res_a; // initiator may error or hang up; only responder behavior is contractual
+    }
+
+    #[tokio::test]
+    async fn oversized_reassembled_message_is_rejected() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let roster_b = roster_with(&a);
+        let (sa, sb) = tokio::io::duplex(1 << 16);
+        let (mut ca, (mut cb, _who)) =
+            tokio::try_join!(connect(sa, &a, b.public()), accept(sb, &b, &roster_b)).unwrap();
+
+        // A message whose encoding exceeds the 16 MiB reassembly cap. On
+        // the wire this is hundreds of frames, each under the frame limit
+        // and carrying more_follows = 1 until the last one — exactly the
+        // shape a malicious peer would stream to exhaust receiver memory.
+        // The receiver must refuse to reassemble past the cap rather than
+        // buffer without bound.
+        let msg = Message::FetchReply {
+            seq: 1,
+            content: Some(vec![0u8; 17 * 1024 * 1024]),
+        };
+        let sender = tokio::spawn(async move {
+            // A send error is expected when the receiver bails early and
+            // the pipe closes under us.
+            let _ = ca.send(&msg).await;
+        });
+
+        let res = cb.recv().await;
+        assert!(res.is_err(), "recv must reject an oversized message");
+        drop(cb); // close the pipe so a mid-message sender unblocks
+        sender.await.unwrap();
     }
 
     #[tokio::test]
