@@ -1,5 +1,7 @@
 pub mod backend;
+pub mod config;
 pub mod control;
+pub mod daemon;
 pub mod discovery;
 pub mod engine;
 pub mod identity;
