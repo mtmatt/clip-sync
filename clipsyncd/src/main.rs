@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use clipsyncd::backend::FakeClipboard;
 use clipsyncd::config::Config;
 use clipsyncd::daemon::DaemonBuilder;
@@ -24,9 +25,13 @@ async fn main() -> Result<()> {
         None => Config::load()?,
     };
 
-    // Platform backends are implemented in Tasks 12 and 13. Until those land,
-    // keep the daemon composition executable for wiring and control testing.
+    #[cfg(target_os = "macos")]
+    let backend = clipsyncd::backend_macos::MacosBackend::new()?;
+    #[cfg(target_os = "linux")]
+    let backend = clipsyncd::backend_x11::X11Backend::new()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let (backend, _fake_handle) = FakeClipboard::new();
+
     let handle = DaemonBuilder::new(config).backend(backend).run().await?;
     tracing::info!(port = handle.port, "listening");
     tokio::signal::ctrl_c().await?;
