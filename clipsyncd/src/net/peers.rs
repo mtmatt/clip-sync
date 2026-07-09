@@ -104,6 +104,7 @@ pub struct PeerManager;
 pub struct PeerManagerHandle {
     cmd_tx: mpsc::Sender<Command>,
     pairing_rx: Arc<Mutex<mpsc::Receiver<TcpStream>>>,
+    bytes_sent: Arc<AtomicU64>,
 }
 
 impl PeerManager {
@@ -143,6 +144,7 @@ impl PeerManager {
         let (events_tx, events_rx) = mpsc::channel(256);
         let (conn_evt_tx, conn_evt_rx) = mpsc::channel(256);
         let (pairing_tx, pairing_rx) = mpsc::channel(8);
+        let bytes_sent = Arc::new(AtomicU64::new(0));
 
         let inner = Inner {
             my_id,
@@ -158,6 +160,7 @@ impl PeerManager {
             silence_timeout,
             initial_backoff,
             gen_counter: Arc::new(AtomicU64::new(0)),
+            bytes_sent: bytes_sent.clone(),
             background_tasks: Vec::new(),
         };
 
@@ -166,6 +169,7 @@ impl PeerManager {
         let handle = PeerManagerHandle {
             cmd_tx,
             pairing_rx: Arc::new(Mutex::new(pairing_rx)),
+            bytes_sent,
         };
         Ok((port, handle, events_rx))
     }
@@ -210,6 +214,10 @@ impl PeerManagerHandle {
     /// manager has shut down. Unused until Task 10.
     pub async fn next_pairing_stream(&self) -> Option<TcpStream> {
         self.pairing_rx.lock().await.recv().await
+    }
+
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Relaxed)
     }
 }
 
@@ -275,6 +283,7 @@ struct Inner {
     /// Shared globally-unique connection generation counter; incremented by
     /// whichever task (dial loop or accept handler) completes a handshake.
     gen_counter: Arc<AtomicU64>,
+    bytes_sent: Arc<AtomicU64>,
     /// Every background task ever spawned by this manager (dial loops and
     /// per-connection accept handlers), so shutdown can abort all of them.
     /// Not pruned as tasks finish on their own — acceptable for a
@@ -337,6 +346,7 @@ impl Inner {
             self.silence_timeout,
             self.initial_backoff,
             self.gen_counter.clone(),
+            self.bytes_sent.clone(),
         ));
         self.track_task(handle);
     }
@@ -349,6 +359,7 @@ impl Inner {
         let ping_interval = self.ping_interval;
         let silence_timeout = self.silence_timeout;
         let gen_counter = self.gen_counter.clone();
+        let bytes_sent = self.bytes_sent.clone();
 
         let handle = tokio::spawn(async move {
             let marker = peek_marker(&stream).await;
@@ -376,6 +387,7 @@ impl Inner {
                         conn_evt_tx,
                         ping_interval,
                         silence_timeout,
+                        bytes_sent,
                     )
                     .await;
                 }
@@ -522,6 +534,7 @@ async fn run_connection<S>(
     conn_evt_tx: mpsc::Sender<ConnEvent>,
     ping_interval: Duration,
     silence_timeout: Duration,
+    bytes_sent: Arc<AtomicU64>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -557,9 +570,11 @@ async fn run_connection<S>(
             maybe_msg = outbound_rx.recv() => {
                 match maybe_msg {
                     Some(msg) => {
+                        let payload_len = clipsync_proto::encode(&msg).len() as u64;
                         if channel.send(&msg).await.is_err() {
                             break;
                         }
+                        bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
                         last_traffic = Instant::now();
                     }
                     None => break, // superseded or manager shut down
@@ -572,6 +587,10 @@ async fn run_connection<S>(
                         if channel.send(&Message::Pong).await.is_err() {
                             break;
                         }
+                        bytes_sent.fetch_add(
+                            clipsync_proto::encode(&Message::Pong).len() as u64,
+                            Ordering::Relaxed,
+                        );
                         last_traffic = Instant::now();
                     }
                     Ok(Message::Pong) => {
@@ -605,6 +624,10 @@ async fn run_connection<S>(
                 if channel.send(&Message::Ping).await.is_err() {
                     break;
                 }
+                bytes_sent.fetch_add(
+                    clipsync_proto::encode(&Message::Ping).len() as u64,
+                    Ordering::Relaxed,
+                );
                 last_traffic = Instant::now();
             }
         }
@@ -631,6 +654,7 @@ async fn run_dial_loop(
     silence_timeout: Duration,
     initial_backoff: Duration,
     gen_counter: Arc<AtomicU64>,
+    bytes_sent: Arc<AtomicU64>,
 ) {
     let mut backoff = initial_backoff;
     loop {
@@ -664,6 +688,7 @@ async fn run_dial_loop(
                         conn_evt_tx.clone(),
                         ping_interval,
                         silence_timeout,
+                        bytes_sent.clone(),
                     )
                     .await;
                 }

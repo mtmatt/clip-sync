@@ -116,6 +116,7 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
             port,
             device_id,
             cmd_tx,
+            peer_handle,
             tasks: vec![control_task, pairing_bridge, core_task],
         })
     }
@@ -125,12 +126,17 @@ pub struct DaemonHandle {
     pub port: u16,
     pub device_id: DeviceId,
     cmd_tx: mpsc::Sender<DaemonCommand>,
+    peer_handle: PeerManagerHandle,
     tasks: Vec<JoinHandle<Result<()>>>,
 }
 
 impl DaemonHandle {
     pub async fn add_peer_addr(&self, id: DeviceId, addr: SocketAddr) {
         let _ = self.cmd_tx.send(DaemonCommand::AddPeerAddr(id, addr)).await;
+    }
+
+    pub fn bytes_sent(&self) -> u64 {
+        self.peer_handle.bytes_sent()
     }
 
     pub async fn shutdown(mut self) {
