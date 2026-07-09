@@ -28,14 +28,22 @@
 //! Even with the rule above, races are possible (e.g. a stale connection on
 //! one side overlapping a fresh one on the other). Policy: **newest wins**.
 //! Every established connection is tagged with a monotonically increasing
-//! generation number from a shared counter. When a new connection for a
-//! peer supersedes an old one, the manager simply replaces the map entry;
-//! the old connection task notices its outbound channel has been dropped
-//! (its `Sender` was the one just replaced) and winds itself down. A
-//! `Closed` notification from a connection is only honored if its
-//! generation still matches the live entry, so a late notification from a
-//! connection that already lost a race can't clobber the entry that beat
-//! it.
+//! generation number from a shared counter. All three connection events are
+//! generation-gated against the live map entry, so ordering races between
+//! two connections for the same peer resolve deterministically in favor of
+//! the higher generation:
+//!
+//! * `Established` only replaces the live entry if its generation is
+//!   strictly greater; a lower-or-equal generation (an out-of-order
+//!   Establishment from a connection that already lost) is rejected by
+//!   dropping its outbound `Sender`, which winds that losing connection
+//!   down without disturbing the incumbent. Replacing the entry likewise
+//!   drops the superseded connection's `Sender`, winding *it* down.
+//! * `Received` is delivered only if it carries the live generation, so a
+//!   losing connection's in-flight messages can't leak through mid-handover.
+//! * `Closed` is honored only if it carries the live generation, so a late
+//!   close from a connection that already lost a race can't evict the entry
+//!   that beat it.
 //!
 //! # Pairing seam (consumed by Task 10)
 //!
@@ -106,17 +114,26 @@ impl PeerManager {
         roster: Arc<Mutex<Roster>>,
         listen: SocketAddr,
     ) -> Result<(u16, PeerManagerHandle, mpsc::Receiver<PeerEvent>)> {
-        Self::start_with_timing(id, roster, listen, PROD_PING_INTERVAL, PROD_SILENCE_TIMEOUT).await
+        Self::start_with_timing(
+            id,
+            roster,
+            listen,
+            PROD_PING_INTERVAL,
+            PROD_SILENCE_TIMEOUT,
+            INITIAL_BACKOFF,
+        )
+        .await
     }
 
-    /// Like [`PeerManager::start`] but with injectable ping/silence timing,
-    /// for fast tests.
+    /// Like [`PeerManager::start`] but with injectable ping/silence timing
+    /// and initial reconnect backoff, for fast tests.
     pub async fn start_with_timing(
         id: Identity,
         roster: Arc<Mutex<Roster>>,
         listen: SocketAddr,
         ping_interval: Duration,
         silence_timeout: Duration,
+        initial_backoff: Duration,
     ) -> Result<(u16, PeerManagerHandle, mpsc::Receiver<PeerEvent>)> {
         let listener = TcpListener::bind(listen).await?;
         let port = listener.local_addr()?.port();
@@ -139,6 +156,7 @@ impl PeerManager {
             pairing_tx,
             ping_interval,
             silence_timeout,
+            initial_backoff,
             gen_counter: Arc::new(AtomicU64::new(0)),
             background_tasks: Vec::new(),
         };
@@ -213,6 +231,7 @@ enum ConnEvent {
     },
     Received {
         peer: DeviceId,
+        generation: u64,
         msg: Message,
     },
     Closed {
@@ -249,6 +268,10 @@ struct Inner {
     pairing_tx: mpsc::Sender<TcpStream>,
     ping_interval: Duration,
     silence_timeout: Duration,
+    /// Delay before the first reconnect attempt after a failed or dropped
+    /// connection; doubles each subsequent failure up to [`MAX_BACKOFF`] and
+    /// resets to this value on every successful handshake.
+    initial_backoff: Duration,
     /// Shared globally-unique connection generation counter; incremented by
     /// whichever task (dial loop or accept handler) completes a handshake.
     gen_counter: Arc<AtomicU64>,
@@ -260,6 +283,14 @@ struct Inner {
 }
 
 impl Inner {
+    /// Records a spawned background task so it can be aborted at shutdown,
+    /// first pruning handles for tasks that have already finished on their
+    /// own so the vector can't grow without bound over the daemon's life.
+    fn track_task(&mut self, handle: JoinHandle<()>) {
+        self.background_tasks.retain(|h| !h.is_finished());
+        self.background_tasks.push(handle);
+    }
+
     fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::Broadcast(msg) => {
@@ -304,9 +335,10 @@ impl Inner {
             self.conn_evt_tx.clone(),
             self.ping_interval,
             self.silence_timeout,
+            self.initial_backoff,
             self.gen_counter.clone(),
         ));
-        self.background_tasks.push(handle);
+        self.track_task(handle);
     }
 
     fn spawn_incoming(&mut self, stream: TcpStream) {
@@ -352,7 +384,7 @@ impl Inner {
                 }
             }
         });
-        self.background_tasks.push(handle);
+        self.track_task(handle);
     }
 
     async fn handle_conn_event(&mut self, evt: ConnEvent) {
@@ -362,26 +394,58 @@ impl Inner {
                 outbound_tx,
                 generation,
             } => {
-                let is_new = !self.peers.contains_key(&peer);
-                // Replacing the map entry drops the old `outbound_tx` (if
-                // any), which signals the superseded connection task to
-                // shut itself down — see module docs.
-                self.peers.insert(
-                    peer,
-                    PeerState {
-                        outbound_tx,
-                        generation,
-                    },
-                );
-                if is_new {
-                    let _ = self.events_tx.send(PeerEvent::Connected(peer)).await;
+                match self.peers.get(&peer) {
+                    None => {
+                        // Brand-new peer: store it and surface Connected.
+                        self.peers.insert(
+                            peer,
+                            PeerState {
+                                outbound_tx,
+                                generation,
+                            },
+                        );
+                        let _ = self.events_tx.send(PeerEvent::Connected(peer)).await;
+                    }
+                    Some(existing) if generation > existing.generation => {
+                        // Newest wins: this connection supersedes the live
+                        // one. Overwriting drops the old `outbound_tx`, which
+                        // winds the losing (older) connection task down. The
+                        // peer is already Connected from the app's view, so no
+                        // duplicate event is emitted.
+                        self.peers.insert(
+                            peer,
+                            PeerState {
+                                outbound_tx,
+                                generation,
+                            },
+                        );
+                    }
+                    Some(_) => {
+                        // Out-of-order Establishment from a connection that
+                        // already lost the race (its generation is <= the
+                        // live one). Reject it: dropping `outbound_tx` here
+                        // winds the losing connection down and leaves the
+                        // incumbent untouched, so a stale connection can never
+                        // silently reinstate itself.
+                        drop(outbound_tx);
+                    }
                 }
             }
-            ConnEvent::Received { peer, msg } => {
-                let _ = self
-                    .events_tx
-                    .send(PeerEvent::Received { from: peer, msg })
-                    .await;
+            ConnEvent::Received {
+                peer,
+                generation,
+                msg,
+            } => {
+                // Only surface traffic from the connection that currently owns
+                // this peer, so a losing/superseded connection's in-flight
+                // messages don't leak through mid-handover.
+                let live = matches!(self.peers.get(&peer), Some(s) if s.generation == generation);
+                if live {
+                    let _ = self
+                        .events_tx
+                        .send(PeerEvent::Received { from: peer, msg })
+                        .await;
+                }
             }
             ConnEvent::Closed { peer, generation } => {
                 let still_current =
@@ -474,11 +538,21 @@ async fn run_connection<S>(
         return; // manager already gone
     }
 
-    let mut last_activity = Instant::now();
-    let mut ticker = tokio::time::interval(ping_interval);
-    ticker.tick().await; // consume the immediate first tick
+    // Two independent clocks:
+    // * `last_recv` drives silence detection and is bumped only by *received*
+    //   traffic — a peer that has gone quiet is dead regardless of what we're
+    //   sending it.
+    // * `last_traffic` drives the keepalive ping and is bumped by traffic in
+    //   *either* direction, so a busy channel never accrues a full idle
+    //   interval and therefore never gets a spurious ping; we ping only after
+    //   a complete `ping_interval` with no traffic at all.
+    let mut last_recv = Instant::now();
+    let mut last_traffic = Instant::now();
 
     loop {
+        let ping_at = last_traffic + ping_interval;
+        let silence_at = last_recv + silence_timeout;
+
         tokio::select! {
             maybe_msg = outbound_rx.recv() => {
                 match maybe_msg {
@@ -486,6 +560,7 @@ async fn run_connection<S>(
                         if channel.send(&msg).await.is_err() {
                             break;
                         }
+                        last_traffic = Instant::now();
                     }
                     None => break, // superseded or manager shut down
                 }
@@ -493,17 +568,26 @@ async fn run_connection<S>(
             recv_result = channel.recv() => {
                 match recv_result {
                     Ok(Message::Ping) => {
-                        last_activity = Instant::now();
+                        last_recv = Instant::now();
                         if channel.send(&Message::Pong).await.is_err() {
                             break;
                         }
+                        last_traffic = Instant::now();
                     }
                     Ok(Message::Pong) => {
-                        last_activity = Instant::now();
+                        let now = Instant::now();
+                        last_recv = now;
+                        last_traffic = now;
                     }
                     Ok(msg) => {
-                        last_activity = Instant::now();
-                        if conn_evt_tx.send(ConnEvent::Received { peer, msg }).await.is_err() {
+                        let now = Instant::now();
+                        last_recv = now;
+                        last_traffic = now;
+                        if conn_evt_tx
+                            .send(ConnEvent::Received { peer, generation, msg })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -513,14 +597,15 @@ async fn run_connection<S>(
                     }
                 }
             }
-            _ = ticker.tick() => {
-                if last_activity.elapsed() >= silence_timeout {
-                    tracing::info!(?peer, "no traffic within silence timeout; disconnecting");
-                    break;
-                }
+            _ = tokio::time::sleep_until(silence_at) => {
+                tracing::info!(?peer, "no traffic within silence timeout; disconnecting");
+                break;
+            }
+            _ = tokio::time::sleep_until(ping_at) => {
                 if channel.send(&Message::Ping).await.is_err() {
                     break;
                 }
+                last_traffic = Instant::now();
             }
         }
     }
@@ -544,9 +629,10 @@ async fn run_dial_loop(
     conn_evt_tx: mpsc::Sender<ConnEvent>,
     ping_interval: Duration,
     silence_timeout: Duration,
+    initial_backoff: Duration,
     gen_counter: Arc<AtomicU64>,
 ) {
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = initial_backoff;
     loop {
         let remote_public = {
             let guard = roster.lock().await;
@@ -562,7 +648,14 @@ async fn run_dial_loop(
         match TcpStream::connect(addr).await {
             Ok(stream) => match noise_connect(stream, &identity, remote_public).await {
                 Ok(channel) => {
-                    backoff = INITIAL_BACKOFF;
+                    // A completed handshake is a success: reset the backoff
+                    // so that if this connection later dies we reconnect
+                    // starting from `initial_backoff` again. Crucially we do
+                    // NOT skip the post-disconnect sleep below — a flapping or
+                    // hostile peer that repeatedly connects then drops must
+                    // still be dialed no faster than the backoff schedule,
+                    // never in a zero-delay hot loop.
+                    backoff = initial_backoff;
                     let generation = gen_counter.fetch_add(1, Ordering::Relaxed);
                     run_connection(
                         channel,
@@ -573,12 +666,13 @@ async fn run_dial_loop(
                         silence_timeout,
                     )
                     .await;
-                    continue;
                 }
                 Err(e) => tracing::warn!(?peer, error = %e, "noise handshake failed dialing peer"),
             },
             Err(e) => tracing::warn!(?peer, error = %e, "tcp connect to peer failed"),
         }
+        // Applies after every path that reached here: TCP failure, handshake
+        // failure, or a previously-live connection dropping.
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
@@ -672,6 +766,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             StdDuration::from_millis(50),
             StdDuration::from_millis(150),
+            StdDuration::from_millis(50),
         )
         .await
         .unwrap();
@@ -691,6 +786,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_waits_backoff_after_disconnect() {
+        // The manager under test must be the dialing side, so give it the
+        // lower DeviceId.
+        let (p, q) = (Identity::generate(), Identity::generate());
+        let (m_id, peer_id) = if p.device_id() < q.device_id() {
+            (p, q)
+        } else {
+            (q, p)
+        };
+
+        // Fake peer listener: accepts, completes the Noise handshake as
+        // responder, then immediately drops the connection — a peer that
+        // keeps flapping. Records the wall-clock time of every inbound accept
+        // so the test can measure the delay between successive dials.
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_port = peer_listener.local_addr().unwrap().port();
+        let roster_knowing_m = single_entry_roster(&m_id);
+        let peer_identity = peer_id.clone();
+        let (acc_tx, mut acc_rx) = mpsc::channel::<std::time::Instant>(8);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = peer_listener.accept().await else {
+                    break;
+                };
+                let _ = acc_tx.send(std::time::Instant::now()).await;
+                let guard = roster_knowing_m.lock().await;
+                let res = noise_accept(stream, &peer_identity, &guard).await;
+                drop(guard);
+                drop(res); // drop channel + stream => peer disconnects
+            }
+        });
+
+        let initial_backoff = StdDuration::from_millis(200);
+        let (_port_m, hm, _evs) = PeerManager::start_with_timing(
+            m_id,
+            single_entry_roster(&peer_id),
+            "127.0.0.1:0".parse().unwrap(),
+            StdDuration::from_secs(10), // ping — irrelevant to this test
+            StdDuration::from_secs(30), // silence — irrelevant to this test
+            initial_backoff,
+        )
+        .await
+        .unwrap();
+
+        hm.add_peer_addr(peer_id.device_id(), ([127, 0, 0, 1], peer_port).into())
+            .await;
+
+        let t1 = tokio::time::timeout(StdDuration::from_secs(5), acc_rx.recv())
+            .await
+            .expect("timed out waiting for first dial")
+            .expect("accept channel closed");
+        let t2 = tokio::time::timeout(StdDuration::from_secs(5), acc_rx.recv())
+            .await
+            .expect("timed out waiting for reconnect dial")
+            .expect("accept channel closed");
+
+        let gap = t2.duration_since(t1);
+        assert!(
+            gap >= StdDuration::from_millis(150),
+            "reconnect must wait ~initial_backoff after a disconnect; gap was {gap:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn pair_prefixed_stream_is_routed_to_pairing_channel() {
         let id = Identity::generate();
         let roster = single_entry_roster(&Identity::generate());
@@ -700,6 +859,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             StdDuration::from_secs(10),
             StdDuration::from_secs(30),
+            StdDuration::from_secs(1),
         )
         .await
         .unwrap();
