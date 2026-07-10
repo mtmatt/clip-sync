@@ -6,6 +6,13 @@
 //! messages, and the real clipboard backend to this state machine.
 
 use clipsync_proto::{DeviceId, Message};
+use std::collections::VecDeque;
+
+/// How many recent fulfillment hashes to remember for loop prevention.
+/// Multiple slots are needed because back-to-back fulfillments can outrun the
+/// backend's `Changed` echoes: fulfill A, then fulfill B before the Changed(A)
+/// echo is delivered — both echoes must still be recognized and suppressed.
+const FULFILLED_RING_CAPACITY: usize = 8;
 
 /// A remote peer's clipboard announcement, decoded from `Message::Announce`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,9 +56,11 @@ pub enum Action {
 ///   is gone with nothing to offer.
 /// - `pending_paste`: whether the backend has an outstanding paste request
 ///   waiting on a `Fetch` we issued.
-/// - `last_fulfilled_hash`: the hash of content we just served via
-///   `ServePaste`, so we can suppress the one local "change" notification
-///   that follows (loop prevention).
+/// - `fulfilled_hashes`: hashes of content recently served via `ServePaste`,
+///   so we can suppress the local "change" notification each fulfillment
+///   causes (loop prevention). A small ring rather than a single slot, so a
+///   delayed echo survives a second fulfillment happening before it arrives;
+///   each entry suppresses exactly one echo.
 pub struct Engine {
     enabled: bool,
     my_seq: u64,
@@ -59,7 +68,7 @@ pub struct Engine {
     promised: Option<(DeviceId, AnnounceData)>,
     snapshot: Option<Vec<u8>>,
     pending_paste: bool,
-    last_fulfilled_hash: Option<[u8; 32]>,
+    fulfilled_hashes: VecDeque<[u8; 32]>,
 }
 
 impl Engine {
@@ -72,13 +81,16 @@ impl Engine {
             promised: None,
             snapshot: None,
             pending_paste: false,
-            last_fulfilled_hash: None,
+            fulfilled_hashes: VecDeque::with_capacity(FULFILLED_RING_CAPACITY),
         }
     }
 
     /// Enables or disables sync. Disabling clears any held promise.
     pub fn set_enabled(&mut self, on: bool) -> Vec<Action> {
         self.enabled = on;
+        if !on {
+            self.fulfilled_hashes.clear();
+        }
         if !on && self.promised.take().is_some() {
             self.snapshot = None;
             self.pending_paste = false;
@@ -98,10 +110,14 @@ impl Engine {
             return vec![];
         }
         let hash = *blake3::hash(&content).as_bytes();
-        if self.last_fulfilled_hash == Some(hash) {
+        if let Some(index) = self
+            .fulfilled_hashes
+            .iter()
+            .position(|fulfilled| *fulfilled == hash)
+        {
             // This is the clipboard "change" caused by our own ServePaste
             // resolving; suppress the reannounce exactly once.
-            self.last_fulfilled_hash = None;
+            self.fulfilled_hashes.remove(index);
             return vec![];
         }
         // A real local copy supersedes any remote promise we were holding.
@@ -215,7 +231,11 @@ impl Engine {
     /// Serve `content` to the pending paste, clear promise state, and arm
     /// loop-prevention for the local "change" event that follows.
     fn fulfill(&mut self, content: Vec<u8>) -> Vec<Action> {
-        self.last_fulfilled_hash = Some(*blake3::hash(&content).as_bytes());
+        if self.fulfilled_hashes.len() == FULFILLED_RING_CAPACITY {
+            self.fulfilled_hashes.pop_front();
+        }
+        self.fulfilled_hashes
+            .push_back(*blake3::hash(&content).as_bytes());
         self.promised = None;
         self.snapshot = None;
         self.pending_paste = false;
@@ -351,6 +371,39 @@ mod tests {
                 content: Some(b"newer".to_vec())
             }
         );
+    }
+
+    #[test]
+    fn back_to_back_fulfillments_suppress_both_delayed_echoes() {
+        let mut e = Engine::new([0; 32]);
+        // Fulfill promise A.
+        e.on_remote_announce([5; 32], ann(3, 2000, 7), None);
+        e.on_paste_request();
+        e.on_fetch_reply(3, Some(b"content-A".to_vec()));
+        // Before the backend delivers the Changed(A) echo, a newer announce B
+        // is placed and fulfilled as well.
+        e.on_remote_announce([6; 32], ann(4, 3000, 8), None);
+        e.on_paste_request();
+        e.on_fetch_reply(4, Some(b"content-B".to_vec()));
+        // The delayed Changed(A) echo must still be suppressed...
+        assert_eq!(e.on_local_copy(b"content-A".to_vec(), 5000), vec![]);
+        // ...as is the Changed(B) echo...
+        assert_eq!(e.on_local_copy(b"content-B".to_vec(), 5001), vec![]);
+        // ...but a genuinely new copy still announces.
+        assert_eq!(e.on_local_copy(b"fresh".to_vec(), 6000).len(), 1);
+    }
+
+    #[test]
+    fn disable_reenable_clears_loop_prevention_markers() {
+        let mut e = Engine::new([0; 32]);
+        // Fulfill promise A, arming the loop-prevention marker.
+        e.on_remote_announce([5; 32], ann(3, 2000, 7), None);
+        e.on_paste_request();
+        e.on_fetch_reply(3, Some(b"content-A".to_vec()));
+        e.set_enabled(false);
+        e.set_enabled(true);
+        // The stale marker must not suppress a genuine copy of the same bytes.
+        assert_eq!(e.on_local_copy(b"content-A".to_vec(), 5000).len(), 1);
     }
 
     #[test]
