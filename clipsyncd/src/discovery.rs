@@ -14,9 +14,10 @@
 //! `std::thread` that blocks on `browse_rx.recv()` and forwards mapped
 //! events with `tokio::sync::mpsc::Sender::blocking_send`, which is
 //! documented as safe to call from a plain OS thread outside of any runtime.
-//! The thread exits on its own once the mdns browse channel closes or once
-//! the caller drops the `DiscoveryEvent` receiver (`blocking_send` then
-//! errors and the loop breaks).
+//! The thread exits when the mdns browse channel closes — which
+//! [`Discovery`]'s `Drop` impl triggers by shutting the mdns daemon down —
+//! or earlier, if the caller drops the `DiscoveryEvent` receiver
+//! (`blocking_send` then errors and the loop breaks).
 //!
 //! ## Address selection
 //!
@@ -31,15 +32,16 @@
 //! ## Loopback interface
 //!
 //! `mdns-sd` disables the loopback interface by default, so two daemons on
-//! the same host would never see each other's announcements. We always call
-//! `enable_interface(IfKind::LoopbackV4)`, which only *adds* loopback to the
-//! set of interfaces used (it does not disable any other interface), so
-//! same-host discovery works (needed by our test, and handy for local dev)
-//! without affecting normal multi-host LAN discovery.
+//! the same host would never see each other's announcements. The in-crate
+//! tests below run two `Discovery` instances on one machine, so under
+//! `cfg(test)` only we call `enable_interface(IfKind::LoopbackV4)`, which
+//! *adds* loopback to the set of interfaces used (it does not disable any
+//! other interface). Production daemons skip this, so they emit no needless
+//! loopback mDNS traffic; multi-host LAN discovery is unaffected either way.
 
 use anyhow::{Context, Result};
 use clipsync_proto::DeviceId;
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::sync::mpsc;
@@ -67,9 +69,12 @@ pub enum DiscoveryEvent {
 
 /// Handle to this device's mDNS registration + browse session.
 ///
-/// Dropping `Discovery` drops the daemon handle clone it holds; the
-/// underlying `mdns-sd` background thread and bridge thread wind down on
-/// their own once nothing references them anymore (see module docs).
+/// `mdns-sd`'s background thread only exits on an explicit shutdown command,
+/// so `Discovery` implements [`Drop`]: dropping it unregisters our service
+/// (sending an mDNS "goodbye" so peers see us disappear promptly) and shuts
+/// the daemon thread down, which in turn closes the browse channel and lets
+/// the bridge thread exit. Each step waits briefly (bounded) for the daemon
+/// to acknowledge; failures are logged, never panicked on.
 pub struct Discovery {
     daemon: ServiceDaemon,
     device_id: DeviceId,
@@ -91,11 +96,12 @@ impl Discovery {
     ) -> Result<(Self, mpsc::Receiver<DiscoveryEvent>)> {
         let daemon = ServiceDaemon::new().context("failed to start mDNS daemon")?;
 
-        // See module docs: same-host discovery (our test, and local dev)
-        // requires the loopback interface, which mdns-sd disables by
-        // default. This is additive and does not disable other interfaces.
+        // See module docs: the same-host tests below need the loopback
+        // interface, which mdns-sd disables by default. Enabling is additive
+        // (does not disable other interfaces); production builds skip it.
+        #[cfg(test)]
         daemon
-            .enable_interface(IfKind::LoopbackV4)
+            .enable_interface(mdns_sd::IfKind::LoopbackV4)
             .context("failed to enable loopback interface for mDNS")?;
 
         let instance_label = short_label(&device_id);
@@ -147,6 +153,53 @@ impl Discovery {
             .context("failed to re-register mDNS service for pairing mode change")?;
         Ok(())
     }
+}
+
+/// How long `Drop` waits for the mdns daemon to acknowledge the unregister
+/// and the shutdown, each. Acks normally arrive in well under a millisecond;
+/// this only bounds the wait if the daemon thread is wedged.
+const DROP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        // Withdraw our registration first so a "goodbye" (TTL 0) announcement
+        // goes out and peers see us disappear promptly rather than waiting
+        // for cache expiry.
+        let fullname = format!("{}.{}", self.instance_label, SERVICE_TYPE);
+        match retry_again(|| self.daemon.unregister(&fullname)) {
+            Ok(ack) => {
+                let _ = ack.recv_timeout(DROP_ACK_TIMEOUT);
+            }
+            Err(e) => tracing::debug!("mdns unregister on drop failed: {e}"),
+        }
+
+        // Stop the mdns-sd daemon thread. Its exit drops the browse-channel
+        // senders, which unblocks the bridge thread's `recv()` and ends it,
+        // closing our DiscoveryEvent channel in turn.
+        match retry_again(|| self.daemon.shutdown()) {
+            Ok(ack) => {
+                let _ = ack.recv_timeout(DROP_ACK_TIMEOUT);
+            }
+            Err(e) => tracing::debug!("mdns shutdown on drop failed: {e}"),
+        }
+    }
+}
+
+/// `mdns-sd` documents that its command-sending APIs can fail with
+/// `Error::Again` (command channel momentarily full) and should be retried
+/// only in that case. Retry a few times, then give up.
+fn retry_again<T>(mut f: impl FnMut() -> mdns_sd::Result<T>) -> mdns_sd::Result<T> {
+    let mut last = f();
+    for _ in 0..3 {
+        match last {
+            Err(mdns_sd::Error::Again) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                last = f();
+            }
+            other => return other,
+        }
+    }
+    last
 }
 
 /// Runs on a dedicated OS thread for the lifetime of a `Discovery` browse
@@ -222,6 +275,10 @@ fn build_service_info(
     port: u16,
     pairing: bool,
 ) -> Result<ServiceInfo> {
+    // Note: RFC 6763 caps a single TXT property at 255 bytes (key + '=' +
+    // value); mdns-sd silently truncates longer ones. A `device_name` over
+    // ~250 bytes would therefore arrive truncated on peers. Not enforced
+    // here: harmless cosmetically, and real device names are far shorter.
     let txt: [(&str, String); 3] = [
         (TXT_KEY_ID, hex::encode(device_id)),
         (TXT_KEY_PAIRING, if pairing { "1" } else { "0" }.to_string()),
@@ -281,5 +338,26 @@ mod tests {
             _ => panic!(),
         }
         drop(d1);
+    }
+
+    #[tokio::test]
+    // requires multicast; run locally and in CI linux runner via
+    // `cargo test -- --ignored discovery`
+    #[ignore]
+    async fn drop_shuts_down_bridge_and_daemon() {
+        let (d, mut rx) = Discovery::start([3; 32], "three", 4003).unwrap();
+        drop(d);
+        // Drop must shut the mdns daemon down, which closes the browse
+        // channel and lets the bridge thread exit; the bridge thread dropping
+        // its Sender closes our event channel, so `recv()` returns `None`.
+        // Without a working shutdown path this blocks until the timeout.
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "event channel not closed after dropping Discovery: bridge thread still alive"
+        );
     }
 }
