@@ -17,3 +17,7 @@ clipsync status
 
 Install `packaging/clipsyncd.service` as a Linux systemd user unit or
 `packaging/clipsyncd.plist` as a macOS LaunchAgent for autostart.
+
+On macOS, `clipsyncd` self-spawns one private AppKit pasteboard helper so that
+paste callbacks run on a process main thread. Service managers should launch
+only the parent daemon; it starts, monitors, and restarts the helper itself.

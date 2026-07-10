@@ -11,15 +11,16 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSTimer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{mpsc as sync_mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::time::interval;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 pub const HELPER_ARG: &str = "--macos-pasteboard-helper";
 
@@ -479,73 +480,381 @@ impl HelperMainState {
     }
 }
 
-pub struct MacosBackend;
+#[derive(Default)]
+struct ParentBridgeState {
+    next_read_id: u64,
+    pending_reads: HashMap<u64, oneshot::Sender<Option<Vec<u8>>>>,
+    promise_active: bool,
+}
+
+impl ParentBridgeState {
+    fn command(&mut self, command: BackendCmd) -> HelperCommand {
+        match command {
+            BackendCmd::PlacePromise => {
+                self.promise_active = true;
+                HelperCommand::PlacePromise
+            }
+            BackendCmd::ClearPromise => {
+                self.promise_active = false;
+                HelperCommand::ClearPromise
+            }
+            BackendCmd::ServePaste(content) => {
+                self.promise_active = false;
+                HelperCommand::ServePaste(content)
+            }
+            BackendCmd::ReadCurrent(reply) => {
+                let id = self.next_available_read_id();
+                self.pending_reads.insert(id, reply);
+                HelperCommand::ReadCurrent(id)
+            }
+        }
+    }
+
+    fn event(&mut self, event: HelperEvent) -> std::result::Result<Option<BackendEvent>, String> {
+        match event {
+            HelperEvent::Changed(content) => {
+                self.promise_active = false;
+                Ok(Some(BackendEvent::Changed { content }))
+            }
+            HelperEvent::PasteRequested => Ok(Some(BackendEvent::PasteRequested)),
+            HelperEvent::Degraded(message) => Ok(Some(BackendEvent::Degraded(message))),
+            HelperEvent::Current(id, content) => {
+                let Some(reply) = self.pending_reads.remove(&id) else {
+                    return Err(format!(
+                        "macOS pasteboard helper returned unknown read id {id}"
+                    ));
+                };
+                let _ = reply.send(content);
+                Ok(None)
+            }
+        }
+    }
+
+    fn fail_outstanding_reads(&mut self) {
+        for (_, reply) in self.pending_reads.drain() {
+            let _ = reply.send(None);
+        }
+    }
+
+    fn replay_command(&self) -> Option<HelperCommand> {
+        self.promise_active.then_some(HelperCommand::PlacePromise)
+    }
+
+    fn next_available_read_id(&mut self) -> u64 {
+        loop {
+            let id = self.next_read_id;
+            self.next_read_id = self.next_read_id.wrapping_add(1);
+            if !self.pending_reads.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+}
+
+struct RestartBackoff {
+    next: Duration,
+}
+
+impl Default for RestartBackoff {
+    fn default() -> Self {
+        Self {
+            next: Duration::from_millis(50),
+        }
+    }
+}
+
+impl RestartBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = self.next.saturating_mul(2).min(Duration::from_secs(1));
+        delay
+    }
+
+    fn record_successful_traffic(&mut self) {
+        self.next = Duration::from_millis(50);
+    }
+}
+
+pub struct MacosBackend {
+    helper_executable: PathBuf,
+}
 
 impl MacosBackend {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        let helper_executable =
+            std::env::current_exe().context("locate clipsyncd helper executable")?;
+        Ok(Self { helper_executable })
+    }
+
+    #[doc(hidden)]
+    pub fn with_helper_executable(path: PathBuf) -> Self {
+        Self {
+            helper_executable: path,
+        }
     }
 }
 
 impl ClipboardBackend for MacosBackend {
     fn start(self) -> (mpsc::Sender<BackendCmd>, mpsc::Receiver<BackendEvent>) {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCmd>(32);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCmd>(32);
         let (event_tx, event_rx) = mpsc::channel::<BackendEvent>(32);
-        tokio::spawn(async move {
-            let mut poll = interval(Duration::from_millis(200));
-            let mut last_seen = read_clipboard().await.ok();
-            loop {
-                tokio::select! {
-                    _ = poll.tick() => {
-                        if let Ok(content) = read_clipboard().await {
-                            if last_seen.as_ref() != Some(&content) {
-                                last_seen = Some(content.clone());
-                                let _ = event_tx.send(BackendEvent::Changed { content }).await;
-                            }
-                        }
-                    }
-                    cmd = cmd_rx.recv() => {
-                        let Some(cmd) = cmd else { break; };
-                        match cmd {
-                            BackendCmd::PlacePromise => {}
-                            BackendCmd::ClearPromise => {}
-                            BackendCmd::ServePaste(content) => {
-                                if let Err(err) = write_clipboard(&content).await {
-                                    let _ = event_tx.send(BackendEvent::Degraded(err.to_string())).await;
-                                } else {
-                                    last_seen = Some(content);
-                                }
-                            }
-                            BackendCmd::ReadCurrent(reply) => {
-                                let _ = reply.send(read_clipboard().await.ok());
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        tokio::spawn(run_parent_bridge(self.helper_executable, cmd_rx, event_tx));
         (cmd_tx, event_rx)
     }
 }
 
-async fn read_clipboard() -> Result<Vec<u8>> {
-    let output = Command::new("pbpaste").output().await?;
-    if !output.status.success() {
-        anyhow::bail!("pbpaste failed with status {}", output.status);
-    }
-    Ok(output.stdout)
+enum BridgeExit {
+    CommandsClosed,
+    Failed {
+        message: String,
+        successful_traffic: bool,
+    },
 }
 
-async fn write_clipboard(content: &[u8]) -> Result<()> {
-    let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(content).await?;
+async fn run_parent_bridge(
+    helper_executable: PathBuf,
+    mut commands: mpsc::Receiver<BackendCmd>,
+    events: mpsc::Sender<BackendEvent>,
+) {
+    let mut backoff = RestartBackoff::default();
+    let mut state = ParentBridgeState::default();
+    while !commands.is_closed() {
+        let child = spawn_helper(&helper_executable);
+        let (mut child, mut stdin, stdout) = match child {
+            Ok(child) => child,
+            Err(err) => {
+                if events
+                    .send(BackendEvent::Degraded(format!(
+                        "failed to start macOS pasteboard helper: {err}"
+                    )))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(backoff.next_delay()).await;
+                continue;
+            }
+        };
+
+        let (reader, mut helper_events) = spawn_helper_event_reader(stdout);
+        let outcome = if let Some(command) = state.replay_command() {
+            match write_async_frame(&mut stdin, &command).await {
+                Ok(()) => {
+                    bridge_helper(
+                        &mut stdin,
+                        &mut helper_events,
+                        &mut commands,
+                        &events,
+                        &mut state,
+                    )
+                    .await
+                }
+                Err(err) => BridgeExit::Failed {
+                    message: format!("failed to replay macOS pasteboard helper promise: {err}"),
+                    successful_traffic: false,
+                },
+            }
+        } else {
+            bridge_helper(
+                &mut stdin,
+                &mut helper_events,
+                &mut commands,
+                &events,
+                &mut state,
+            )
+            .await
+        };
+        state.fail_outstanding_reads();
+        drop(stdin);
+        reader.abort();
+        let _ = reader.await;
+
+        match outcome {
+            BridgeExit::CommandsClosed => {
+                reap_helper(&mut child, true).await;
+                return;
+            }
+            BridgeExit::Failed {
+                message,
+                successful_traffic,
+            } => {
+                reap_helper(&mut child, false).await;
+                if events.send(BackendEvent::Degraded(message)).await.is_err() {
+                    return;
+                }
+                if successful_traffic {
+                    backoff.record_successful_traffic();
+                }
+            }
+        }
+
+        if commands.is_closed() {
+            return;
+        }
+        tokio::time::sleep(backoff.next_delay()).await;
     }
-    let status = child.wait().await?;
-    if !status.success() {
-        anyhow::bail!("pbcopy failed with status {status}");
+}
+
+fn spawn_helper(path: &PathBuf) -> io::Result<(Child, ChildStdin, ChildStdout)> {
+    let mut child = Command::new(path)
+        .arg(HELPER_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("macOS pasteboard helper stdin was not piped"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("macOS pasteboard helper stdout was not piped"))?;
+    Ok((child, stdin, stdout))
+}
+
+async fn bridge_helper(
+    stdin: &mut ChildStdin,
+    helper_events: &mut mpsc::Receiver<io::Result<HelperEvent>>,
+    commands: &mut mpsc::Receiver<BackendCmd>,
+    events: &mpsc::Sender<BackendEvent>,
+    state: &mut ParentBridgeState,
+) -> BridgeExit {
+    let mut successful_traffic = false;
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    let _ = write_async_frame(stdin, &HelperCommand::Shutdown).await;
+                    return BridgeExit::CommandsClosed;
+                };
+                let command = state.command(command);
+                if let Err(err) = write_async_frame(stdin, &command).await {
+                    return BridgeExit::Failed {
+                        message: format!(
+                            "failed to write macOS pasteboard helper command: {err}"
+                        ),
+                        successful_traffic,
+                    };
+                }
+            }
+            event = helper_events.recv() => {
+                let event = match event {
+                    Some(Ok(event)) => event,
+                    Some(Err(err)) => {
+                        return BridgeExit::Failed {
+                            message: format!(
+                                "failed to read macOS pasteboard helper event: {err}"
+                            ),
+                            successful_traffic,
+                        };
+                    }
+                    None => return BridgeExit::Failed {
+                        message: "macOS pasteboard helper event reader stopped without status"
+                            .to_owned(),
+                        successful_traffic,
+                    },
+                };
+                match state.event(event) {
+                    Ok(Some(event)) => {
+                        successful_traffic = true;
+                        if events.send(event).await.is_err() {
+                            return BridgeExit::CommandsClosed;
+                        }
+                    }
+                    Ok(None) => successful_traffic = true,
+                    Err(message) => return BridgeExit::Failed {
+                        message,
+                        successful_traffic,
+                    },
+                }
+            }
+        }
     }
-    Ok(())
+}
+
+fn spawn_helper_event_reader(
+    mut stdout: ChildStdout,
+) -> (
+    tokio::task::JoinHandle<()>,
+    mpsc::Receiver<io::Result<HelperEvent>>,
+) {
+    let (events_tx, events_rx) = mpsc::channel(32);
+    let reader = tokio::spawn(async move {
+        loop {
+            let event = read_async_frame::<_, HelperEvent>(&mut stdout).await;
+            let should_stop = event.is_err();
+            if events_tx.send(event).await.is_err() || should_stop {
+                return;
+            }
+        }
+    });
+    (reader, events_rx)
+}
+
+async fn reap_helper(child: &mut Child, graceful: bool) {
+    let wait = if graceful {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(250)
+    };
+    if tokio::time::timeout(wait, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+async fn read_async_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+) -> io::Result<T> {
+    let length = reader.read_u32().await?;
+    if length > MAX_HELPER_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("helper frame length {length} exceeds maximum {MAX_HELPER_FRAME}"),
+        ));
+    }
+
+    let mut payload = vec![0_u8; length as usize];
+    reader.read_exact(&mut payload).await?;
+    let (value, remainder) = postcard::take_from_bytes(&payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if !remainder.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "helper frame contains {} trailing payload bytes",
+                remainder.len()
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+async fn write_async_frame<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> io::Result<()> {
+    let payload = postcard::to_allocvec(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let length = u32::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper frame payload length exceeds u32",
+        )
+    })?;
+    if length > MAX_HELPER_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("helper frame length {length} exceeds maximum {MAX_HELPER_FRAME}"),
+        ));
+    }
+
+    writer.write_u32(length).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await
 }
 
 impl HelperMainState {
@@ -851,5 +1160,128 @@ mod tests {
         let third_token = install_pending_reply(&pending_reply, third_tx).unwrap();
         assert!(!clear_pending_reply_if_matches(&pending_reply, first_token));
         assert!(clear_pending_reply_if_matches(&pending_reply, third_token));
+    }
+
+    #[tokio::test]
+    async fn parent_bridge_translates_commands_events_and_matches_read_ids() {
+        let mut state = ParentBridgeState::default();
+
+        assert_eq!(
+            state.command(BackendCmd::PlacePromise),
+            HelperCommand::PlacePromise
+        );
+        assert_eq!(
+            state.command(BackendCmd::ClearPromise),
+            HelperCommand::ClearPromise
+        );
+        assert_eq!(
+            state.command(BackendCmd::ServePaste(b"served".to_vec())),
+            HelperCommand::ServePaste(b"served".to_vec())
+        );
+
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let first_id = match state.command(BackendCmd::ReadCurrent(first_tx)) {
+            HelperCommand::ReadCurrent(id) => id,
+            command => panic!("unexpected helper command: {command:?}"),
+        };
+        let second_id = match state.command(BackendCmd::ReadCurrent(second_tx)) {
+            HelperCommand::ReadCurrent(id) => id,
+            command => panic!("unexpected helper command: {command:?}"),
+        };
+        assert_ne!(first_id, second_id);
+
+        assert!(state
+            .event(HelperEvent::Current(second_id, Some(b"second".to_vec())))
+            .unwrap()
+            .is_none());
+        assert!(state
+            .event(HelperEvent::Current(first_id, Some(b"first".to_vec())))
+            .unwrap()
+            .is_none());
+        assert_eq!(first_rx.await.unwrap(), Some(b"first".to_vec()));
+        assert_eq!(second_rx.await.unwrap(), Some(b"second".to_vec()));
+
+        match state
+            .event(HelperEvent::Changed(b"copied".to_vec()))
+            .unwrap()
+            .unwrap()
+        {
+            BackendEvent::Changed { content } => assert_eq!(content, b"copied"),
+            _ => panic!("unexpected backend event"),
+        }
+        assert!(matches!(
+            state.event(HelperEvent::PasteRequested).unwrap(),
+            Some(BackendEvent::PasteRequested)
+        ));
+        match state
+            .event(HelperEvent::Degraded("helper warning".to_owned()))
+            .unwrap()
+            .unwrap()
+        {
+            BackendEvent::Degraded(message) => assert_eq!(message, "helper warning"),
+            _ => panic!("unexpected backend event"),
+        }
+        match state.event(HelperEvent::Current(999, None)) {
+            Err(message) => assert!(message.contains("unknown read id 999")),
+            Ok(_) => panic!("unknown read id was accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_bridge_fails_outstanding_reads_when_helper_fails() {
+        let mut state = ParentBridgeState::default();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let _ = state.command(BackendCmd::ReadCurrent(first_tx));
+        let _ = state.command(BackendCmd::ReadCurrent(second_tx));
+
+        state.fail_outstanding_reads();
+
+        assert_eq!(first_rx.await.unwrap(), None);
+        assert_eq!(second_rx.await.unwrap(), None);
+    }
+
+    #[test]
+    fn parent_bridge_persists_and_clears_logical_promise_state() {
+        let mut state = ParentBridgeState::default();
+
+        assert_eq!(state.replay_command(), None);
+        assert_eq!(
+            state.command(BackendCmd::PlacePromise),
+            HelperCommand::PlacePromise
+        );
+        assert_eq!(state.replay_command(), Some(HelperCommand::PlacePromise));
+
+        let event = state
+            .event(HelperEvent::Changed(b"local".to_vec()))
+            .unwrap();
+        assert!(matches!(event, Some(BackendEvent::Changed { .. })));
+        assert_eq!(state.replay_command(), None);
+
+        let _ = state.command(BackendCmd::PlacePromise);
+        assert_eq!(
+            state.command(BackendCmd::ServePaste(b"served".to_vec())),
+            HelperCommand::ServePaste(b"served".to_vec())
+        );
+        assert_eq!(state.replay_command(), None);
+
+        let _ = state.command(BackendCmd::PlacePromise);
+        assert_eq!(
+            state.command(BackendCmd::ClearPromise),
+            HelperCommand::ClearPromise
+        );
+        assert_eq!(state.replay_command(), None);
+    }
+
+    #[test]
+    fn restart_backoff_resets_after_successful_helper_traffic() {
+        let mut backoff = RestartBackoff::default();
+
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        backoff.record_successful_traffic();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
     }
 }
