@@ -1,18 +1,20 @@
 use crate::backend::{BackendCmd, BackendEvent, ClipboardBackend};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType,
+    NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType,
     NSPasteboardTypeString, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSTimer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::process::Stdio;
 use std::sync::{mpsc as sync_mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -21,10 +23,8 @@ use tokio::time::interval;
 
 pub const HELPER_ARG: &str = "--macos-pasteboard-helper";
 
-#[allow(dead_code)]
 const MAX_HELPER_FRAME: u32 = 16 * 1024 * 1024;
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 enum HelperCommand {
     PlacePromise,
@@ -34,7 +34,6 @@ enum HelperCommand {
     Shutdown,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 enum HelperEvent {
     Changed(Vec<u8>),
@@ -43,7 +42,6 @@ enum HelperEvent {
     Current(u64, Option<Vec<u8>>),
 }
 
-#[allow(dead_code)]
 fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
     let mut length = [0_u8; 4];
     reader.read_exact(&mut length)?;
@@ -71,7 +69,6 @@ fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
     Ok(value)
 }
 
-#[allow(dead_code)]
 fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let payload = postcard::to_allocvec(value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -94,26 +91,210 @@ fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<
 }
 
 pub fn run_helper_stdio() -> Result<()> {
+    let main_thread = MainThreadMarker::new()
+        .context("macOS pasteboard helper must run on the process main thread")?;
+    let application = NSApplication::sharedApplication(main_thread);
+    let pasteboard = NSPasteboard::generalPasteboard();
+
+    let pending_reply = new_pending_paste_reply();
+    let (command_tx, command_rx) = sync_mpsc::channel();
+    let (event_tx, event_rx) = sync_mpsc::channel();
+    let (writer_status_tx, writer_status_rx) = sync_mpsc::channel();
+
+    let writer = thread::Builder::new()
+        .name("macos-pasteboard-helper-stdout".to_owned())
+        .spawn(move || {
+            let result = write_helper_events(event_rx);
+            let status = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            let _ = writer_status_tx.send(status);
+            result
+        })
+        .context("spawn macOS pasteboard helper stdout writer")?;
+
+    let reader_events = event_tx.clone();
+    let reader_pending_reply = pending_reply.clone();
+    thread::Builder::new()
+        .name("macos-pasteboard-helper-stdin".to_owned())
+        .spawn(move || {
+            read_helper_commands(command_tx, reader_events, reader_pending_reply);
+        })
+        .context("spawn macOS pasteboard helper stdin reader")?;
+
+    let controller = HelperController::new(
+        main_thread,
+        HelperMainState::new(
+            pasteboard,
+            command_rx,
+            event_tx.clone(),
+            pending_reply,
+            writer_status_rx,
+        ),
+    );
+    // SAFETY: `tick:` is registered below with the exact Objective-C signature
+    // expected by this timer target.
+    let timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            0.02,
+            &controller,
+            sel!(tick:),
+            None,
+            true,
+        )
+    };
+
+    application.run();
+    timer.invalidate();
+    let helper_result = controller.take_result();
+    drop(controller);
+    drop(event_tx);
+    drop(application);
+
+    let Some(helper_result) = helper_result else {
+        return Err(anyhow::anyhow!(
+            "macOS application event loop stopped without a helper result"
+        ));
+    };
+    let writer_result = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("macOS pasteboard helper stdout writer panicked"))?;
+
+    helper_result?;
+    writer_result.context("write macOS pasteboard helper event")
+}
+
+type PasteReply = sync_mpsc::Sender<Vec<u8>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PasteRequestToken(u64);
+
+#[derive(Default)]
+struct PendingPasteReplyState {
+    next_token: u64,
+    current: Option<(PasteRequestToken, PasteReply)>,
+}
+
+type PendingPasteReply = Arc<Mutex<PendingPasteReplyState>>;
+
+#[derive(Debug, Eq, PartialEq)]
+enum InstallPendingReplyError {
+    AlreadyPending,
+    StatePoisoned,
+}
+
+fn new_pending_paste_reply() -> PendingPasteReply {
+    Arc::new(Mutex::new(PendingPasteReplyState::default()))
+}
+
+fn install_pending_reply(
+    pending_reply: &PendingPasteReply,
+    reply: PasteReply,
+) -> std::result::Result<PasteRequestToken, InstallPendingReplyError> {
+    let Ok(mut pending_reply) = pending_reply.lock() else {
+        return Err(InstallPendingReplyError::StatePoisoned);
+    };
+    if pending_reply.current.is_some() {
+        return Err(InstallPendingReplyError::AlreadyPending);
+    }
+
+    let token = PasteRequestToken(pending_reply.next_token);
+    pending_reply.next_token = pending_reply.next_token.wrapping_add(1);
+    pending_reply.current = Some((token, reply));
+    Ok(token)
+}
+
+fn clear_pending_reply_if_matches(
+    pending_reply: &PendingPasteReply,
+    token: PasteRequestToken,
+) -> bool {
+    let Ok(mut pending_reply) = pending_reply.lock() else {
+        return false;
+    };
+    if pending_reply.current.as_ref().map(|(current, _)| *current) != Some(token) {
+        return false;
+    }
+    pending_reply.current.take();
+    true
+}
+
+fn clear_all_pending_replies(pending_reply: &PendingPasteReply) {
+    if let Ok(mut pending_reply) = pending_reply.lock() {
+        pending_reply.current.take();
+    }
+}
+
+enum HelperMainCommand {
+    PlacePromise,
+    ClearPromise,
+    ReadCurrent(u64),
+    Shutdown,
+    ReaderFailed(String),
+}
+
+fn read_helper_commands(
+    commands: sync_mpsc::Sender<HelperMainCommand>,
+    events: sync_mpsc::Sender<HelperEvent>,
+    pending_reply: PendingPasteReply,
+) {
+    let stdin = io::stdin();
+    let mut stdin = stdin.lock();
+    loop {
+        match read_frame::<_, HelperCommand>(&mut stdin) {
+            Ok(HelperCommand::PlacePromise) => {
+                if commands.send(HelperMainCommand::PlacePromise).is_err() {
+                    return;
+                }
+            }
+            Ok(HelperCommand::ClearPromise) => {
+                if commands.send(HelperMainCommand::ClearPromise).is_err() {
+                    return;
+                }
+            }
+            Ok(HelperCommand::ServePaste(content)) => {
+                serve_pending_paste(&pending_reply, &events, content);
+            }
+            Ok(HelperCommand::ReadCurrent(id)) => {
+                if commands.send(HelperMainCommand::ReadCurrent(id)).is_err() {
+                    return;
+                }
+            }
+            Ok(HelperCommand::Shutdown) => {
+                let _ = commands.send(HelperMainCommand::Shutdown);
+                return;
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                let _ = commands.send(HelperMainCommand::Shutdown);
+                return;
+            }
+            Err(err) => {
+                let message = format!("failed to read macOS pasteboard helper command: {err}");
+                let _ = events.send(HelperEvent::Degraded(message.clone()));
+                let _ = commands.send(HelperMainCommand::ReaderFailed(message));
+                return;
+            }
+        }
+    }
+}
+
+fn write_helper_events(events: sync_mpsc::Receiver<HelperEvent>) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    for event in events {
+        write_frame(&mut stdout, &event)?;
+    }
     Ok(())
 }
 
-#[allow(dead_code)]
-type PasteReply = sync_mpsc::Sender<Vec<u8>>;
-#[allow(dead_code)]
-type PendingPasteReply = Arc<Mutex<Option<PasteReply>>>;
-
-#[allow(dead_code)]
 struct ProviderIvars {
-    events: sync_mpsc::Sender<BackendEvent>,
+    events: sync_mpsc::Sender<HelperEvent>,
     pending_reply: PendingPasteReply,
 }
 
 define_class!(
     // SAFETY:
     // - NSObject has no subclassing requirements.
-    // - ProviderIvars is Send + Sync, so the provider can safely be called by AppKit.
+    // - PasteboardProvider and its AppKit callback remain on the process main thread.
     #[unsafe(super = NSObject)]
-    #[thread_kind = AnyThread]
+    #[thread_kind = MainThreadOnly]
     #[ivars = ProviderIvars]
     struct PasteboardProvider;
 
@@ -130,35 +311,58 @@ define_class!(
             _type: &NSPasteboardType,
         ) {
             let (reply_tx, reply_rx) = sync_mpsc::channel();
-            let Ok(mut pending_reply) = self.ivars().pending_reply.lock() else {
-                return;
+            let request_token = match install_pending_reply(&self.ivars().pending_reply, reply_tx) {
+                Ok(token) => token,
+                Err(InstallPendingReplyError::AlreadyPending) => {
+                    let _ = self.ivars().events.send(HelperEvent::Degraded(
+                        "paste request arrived while another request is pending".to_owned(),
+                    ));
+                    return;
+                }
+                Err(InstallPendingReplyError::StatePoisoned) => {
+                    let _ = self.ivars().events.send(HelperEvent::Degraded(
+                        "paste reply state lock is poisoned".to_owned(),
+                    ));
+                    return;
+                }
             };
-            *pending_reply = Some(reply_tx);
-            drop(pending_reply);
 
             if self
                 .ivars()
                 .events
-                .send(BackendEvent::PasteRequested)
+                .send(HelperEvent::PasteRequested)
                 .is_err()
             {
-                clear_pending_reply(&self.ivars().pending_reply);
+                clear_pending_reply_if_matches(&self.ivars().pending_reply, request_token);
                 return;
             }
 
-            let content = reply_rx.recv_timeout(Duration::from_millis(500));
-            clear_pending_reply(&self.ivars().pending_reply);
-            let Ok(content) = content else {
-                return;
+            let content = match reply_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(content) => content,
+                Err(sync_mpsc::RecvTimeoutError::Timeout) => {
+                    clear_pending_reply_if_matches(&self.ivars().pending_reply, request_token);
+                    let _ = self.ivars().events.send(HelperEvent::Degraded(
+                        "paste fulfillment timed out after 500 ms".to_owned(),
+                    ));
+                    return;
+                }
+                Err(sync_mpsc::RecvTimeoutError::Disconnected) => {
+                    clear_pending_reply_if_matches(&self.ivars().pending_reply, request_token);
+                    let _ = self.ivars().events.send(HelperEvent::Degraded(
+                        "paste fulfillment reply channel disconnected".to_owned(),
+                    ));
+                    return;
+                }
             };
+            clear_pending_reply_if_matches(&self.ivars().pending_reply, request_token);
             let Ok(content) = String::from_utf8(content) else {
-                let _ = self.ivars().events.send(BackendEvent::Degraded(
+                let _ = self.ivars().events.send(HelperEvent::Degraded(
                     "clipboard paste content is not valid UTF-8".to_owned(),
                 ));
                 return;
             };
             if !item.setString_forType(&NSString::from_str(&content), pasteboard_string_type()) {
-                let _ = self.ivars().events.send(BackendEvent::Degraded(
+                let _ = self.ivars().events.send(HelperEvent::Degraded(
                     "NSPasteboardItem rejected promised string content".to_owned(),
                 ));
             }
@@ -167,12 +371,12 @@ define_class!(
 );
 
 impl PasteboardProvider {
-    #[allow(dead_code)]
     fn new(
-        events: sync_mpsc::Sender<BackendEvent>,
+        main_thread: MainThreadMarker,
+        events: sync_mpsc::Sender<HelperEvent>,
         pending_reply: PendingPasteReply,
     ) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ProviderIvars {
+        let this = Self::alloc(main_thread).set_ivars(ProviderIvars {
             events,
             pending_reply,
         });
@@ -181,11 +385,98 @@ impl PasteboardProvider {
     }
 }
 
-#[allow(dead_code)]
-enum NativeCmd {
-    PlacePromise,
-    ClearPromise,
-    ReadCurrent(tokio::sync::oneshot::Sender<Option<Vec<u8>>>),
+struct ActivePromise {
+    _provider: Retained<PasteboardProvider>,
+    _item: Retained<NSPasteboardItem>,
+}
+
+struct HelperMainState {
+    pasteboard: Retained<NSPasteboard>,
+    commands: sync_mpsc::Receiver<HelperMainCommand>,
+    events: sync_mpsc::Sender<HelperEvent>,
+    pending_reply: PendingPasteReply,
+    writer_status: sync_mpsc::Receiver<std::result::Result<(), String>>,
+    promise: Option<ActivePromise>,
+    last_change_count: isize,
+    own_change_count: Option<isize>,
+    next_poll: Instant,
+    exit_result: Option<Result<()>>,
+}
+
+struct HelperControllerIvars {
+    state: RefCell<HelperMainState>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSObject has no subclassing requirements.
+    // - HelperController and all of its state remain on the process main thread.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HelperControllerIvars]
+    struct HelperController;
+
+    // SAFETY: NSObjectProtocol has no additional safety requirements.
+    unsafe impl NSObjectProtocol for HelperController {}
+
+    impl HelperController {
+        // SAFETY: This selector is invoked only by the main-thread NSTimer.
+        #[unsafe(method(tick:))]
+        fn timer_fired(&self, _timer: &NSTimer) {
+            let should_stop = {
+                let mut state = self.ivars().state.borrow_mut();
+                if state.exit_result.is_some() {
+                    false
+                } else if let Some(result) = state.step() {
+                    state.exit_result = Some(result);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_stop {
+                NSApplication::sharedApplication(self.mtm()).stop(None);
+            }
+        }
+    }
+);
+
+impl HelperController {
+    fn new(main_thread: MainThreadMarker, state: HelperMainState) -> Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(HelperControllerIvars {
+            state: RefCell::new(state),
+        });
+        // SAFETY: This invokes NSObject's parameterless initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn take_result(&self) -> Option<Result<()>> {
+        self.ivars().state.borrow_mut().exit_result.take()
+    }
+}
+
+impl HelperMainState {
+    fn new(
+        pasteboard: Retained<NSPasteboard>,
+        commands: sync_mpsc::Receiver<HelperMainCommand>,
+        events: sync_mpsc::Sender<HelperEvent>,
+        pending_reply: PendingPasteReply,
+        writer_status: sync_mpsc::Receiver<std::result::Result<(), String>>,
+    ) -> Self {
+        let last_change_count = pasteboard.changeCount();
+        Self {
+            pasteboard,
+            commands,
+            events,
+            pending_reply,
+            writer_status,
+            promise: None,
+            last_change_count,
+            own_change_count: None,
+            next_poll: Instant::now() + Duration::from_millis(200),
+            exit_result: None,
+        }
+    }
 }
 
 pub struct MacosBackend;
@@ -257,78 +548,107 @@ async fn write_clipboard(content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn pasteboard_thread(
-    commands: sync_mpsc::Receiver<NativeCmd>,
-    events: sync_mpsc::Sender<BackendEvent>,
-    pending_reply: PendingPasteReply,
-) {
-    let pasteboard = NSPasteboard::generalPasteboard();
-    // NSPasteboardItem calls its data provider through the thread's CFRunLoop.
-    let run_loop = NSRunLoop::currentRunLoop();
-    let mut provider: Option<Retained<PasteboardProvider>> = None;
-    let mut last_change_count = pasteboard.changeCount();
-    let mut own_change_count = None;
-    let mut next_poll = Instant::now() + Duration::from_millis(200);
-
-    loop {
+impl HelperMainState {
+    fn step(&mut self) -> Option<Result<()>> {
         loop {
-            match commands.try_recv() {
-                Ok(NativeCmd::PlacePromise) => {
-                    provider = place_promise(&pasteboard, &events, &pending_reply);
-                    own_change_count = Some(pasteboard.changeCount());
+            match self.commands.try_recv() {
+                Ok(HelperMainCommand::PlacePromise) => {
+                    self.promise =
+                        place_promise(&self.pasteboard, &self.events, &self.pending_reply);
+                    self.own_change_count = Some(self.pasteboard.changeCount());
                 }
-                Ok(NativeCmd::ClearPromise) => {
+                Ok(HelperMainCommand::ClearPromise) => {
                     // Never restore a clipboard snapshot here: that could overwrite a
                     // concurrent local copy. Dropping our provider only revokes the promise.
-                    provider = None;
-                    clear_pending_reply(&pending_reply);
+                    self.promise = None;
+                    clear_all_pending_replies(&self.pending_reply);
                 }
-                Ok(NativeCmd::ReadCurrent(reply)) => {
-                    let _ = reply.send(read_current(&pasteboard));
+                Ok(HelperMainCommand::ReadCurrent(id)) => {
+                    if self
+                        .events
+                        .send(HelperEvent::Current(id, read_current(&self.pasteboard)))
+                        .is_err()
+                    {
+                        return Some(Err(anyhow::anyhow!(
+                            "macOS pasteboard helper stdout writer stopped"
+                        )));
+                    }
+                }
+                Ok(HelperMainCommand::Shutdown) => return Some(Ok(())),
+                Ok(HelperMainCommand::ReaderFailed(message)) => {
+                    return Some(Err(anyhow::anyhow!(message)))
                 }
                 Err(sync_mpsc::TryRecvError::Empty) => break,
-                Err(sync_mpsc::TryRecvError::Disconnected) => return,
+                Err(sync_mpsc::TryRecvError::Disconnected) => return Some(Ok(())),
             }
         }
 
-        if Instant::now() >= next_poll {
-            let change_count = pasteboard.changeCount();
-            if change_count != last_change_count {
-                last_change_count = change_count;
-                if own_change_count == Some(change_count) {
-                    own_change_count = None;
-                } else if let Some(content) = read_current(&pasteboard) {
-                    let _ = events.send(BackendEvent::Changed { content });
+        if Instant::now() >= self.next_poll {
+            let change_count = self.pasteboard.changeCount();
+            if change_count != self.last_change_count {
+                self.last_change_count = change_count;
+                if self.own_change_count == Some(change_count) {
+                    self.own_change_count = None;
+                } else {
+                    self.own_change_count = None;
+                    self.promise = None;
+                    clear_all_pending_replies(&self.pending_reply);
+                    if let Some(content) = read_current(&self.pasteboard) {
+                        if self.events.send(HelperEvent::Changed(content)).is_err() {
+                            return Some(Err(anyhow::anyhow!(
+                                "macOS pasteboard helper stdout writer stopped"
+                            )));
+                        }
+                    }
                 }
             }
-            next_poll = Instant::now() + Duration::from_millis(200);
+            self.next_poll = Instant::now() + Duration::from_millis(200);
         }
 
-        // Short turns keep the CFRunLoop responsive while bounding command latency.
-        run_loop.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
+        match self.writer_status.try_recv() {
+            Ok(Ok(())) => {
+                return Some(Err(anyhow::anyhow!(
+                    "macOS pasteboard helper stdout writer stopped unexpectedly"
+                )))
+            }
+            Ok(Err(message)) => {
+                return Some(Err(anyhow::anyhow!(
+                    "write macOS pasteboard helper event: {message}"
+                )));
+            }
+            Err(sync_mpsc::TryRecvError::Empty) => {}
+            Err(sync_mpsc::TryRecvError::Disconnected) => {
+                return Some(Err(anyhow::anyhow!(
+                    "macOS pasteboard helper stdout writer stopped without status"
+                )))
+            }
+        }
 
-        // Keep the provider strongly retained for as long as the promise is active.
-        std::hint::black_box(&provider);
+        None
     }
 }
 
-#[allow(dead_code)]
 fn place_promise(
     pasteboard: &NSPasteboard,
-    events: &sync_mpsc::Sender<BackendEvent>,
+    events: &sync_mpsc::Sender<HelperEvent>,
     pending_reply: &PendingPasteReply,
-) -> Option<Retained<PasteboardProvider>> {
-    clear_pending_reply(pending_reply);
+) -> Option<ActivePromise> {
+    clear_all_pending_replies(pending_reply);
     pasteboard.clearContents();
 
-    let provider = PasteboardProvider::new(events.clone(), pending_reply.clone());
+    let Some(main_thread) = MainThreadMarker::new() else {
+        let _ = events.send(HelperEvent::Degraded(
+            "pasteboard promise was not placed on the process main thread".to_owned(),
+        ));
+        return None;
+    };
+    let provider = PasteboardProvider::new(main_thread, events.clone(), pending_reply.clone());
     let item = NSPasteboardItem::new();
     let provider_object: &ProtocolObject<dyn NSPasteboardItemDataProvider> =
         ProtocolObject::from_ref(&*provider);
     let types = NSArray::from_slice(&[pasteboard_string_type()]);
     if !item.setDataProvider_forTypes(provider_object, &types) {
-        let _ = events.send(BackendEvent::Degraded(
+        let _ = events.send(HelperEvent::Degraded(
             "NSPasteboardItem rejected its data provider".to_owned(),
         ));
         return None;
@@ -337,51 +657,61 @@ fn place_promise(
     let writable: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*item);
     let objects = NSArray::from_slice(&[writable]);
     if !pasteboard.writeObjects(&objects) {
-        let _ = events.send(BackendEvent::Degraded(
+        let _ = events.send(HelperEvent::Degraded(
             "NSPasteboard rejected promised clipboard content".to_owned(),
         ));
         return None;
     }
-    Some(provider)
+    Some(ActivePromise {
+        _provider: provider,
+        _item: item,
+    })
 }
 
-#[allow(dead_code)]
 fn read_current(pasteboard: &NSPasteboard) -> Option<Vec<u8>> {
     pasteboard
         .stringForType(pasteboard_string_type())
         .map(|content| content.to_string().into_bytes())
 }
 
-#[allow(dead_code)]
 fn pasteboard_string_type() -> &'static NSPasteboardType {
     // SAFETY: AppKit exports NSPasteboardTypeString for the lifetime of the process.
     unsafe { NSPasteboardTypeString }
 }
 
-#[allow(dead_code)]
-fn serve_pending_paste(pending_reply: &PendingPasteReply, content: Vec<u8>) {
-    let Ok(mut pending_reply) = pending_reply.lock() else {
+fn serve_pending_paste(
+    pending_reply: &PendingPasteReply,
+    events: &sync_mpsc::Sender<HelperEvent>,
+    content: Vec<u8>,
+) {
+    let mut pending_reply = match pending_reply.lock() {
+        Ok(pending_reply) => pending_reply,
+        Err(_) => {
+            let _ = events.send(HelperEvent::Degraded(
+                "paste reply state lock is poisoned".to_owned(),
+            ));
+            return;
+        }
+    };
+    let Some((_token, reply)) = pending_reply.current.take() else {
+        drop(pending_reply);
+        let _ = events.send(HelperEvent::Degraded(
+            "received ServePaste without a pending request".to_owned(),
+        ));
         return;
     };
-    if let Some(reply) = pending_reply.take() {
-        let _ = reply.send(content);
-    }
-}
-
-#[allow(dead_code)]
-fn clear_pending_reply(pending_reply: &PendingPasteReply) {
-    if let Ok(mut pending_reply) = pending_reply.lock() {
-        pending_reply.take();
+    drop(pending_reply);
+    if reply.send(content).is_err() {
+        let _ = events.send(HelperEvent::Degraded(
+            "paste fulfillment receiver disconnected".to_owned(),
+        ));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BackendCmd, BackendEvent, ClipboardBackend};
     use std::io::Cursor;
-    use std::process::{Command, Stdio};
-    use tokio::time::{timeout, Duration};
 
     #[test]
     fn helper_frame_round_trips_every_command() {
@@ -454,61 +784,72 @@ mod tests {
         assert!(err.to_string().contains("exceeds maximum"));
     }
 
-    fn pbcopy(content: &[u8]) {
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(content).unwrap();
-        assert!(child.wait().unwrap().success());
+    #[test]
+    fn helper_serve_routes_to_pending_reply() {
+        let (reply_tx, reply_rx) = sync_mpsc::channel();
+        let pending_reply = new_pending_paste_reply();
+        install_pending_reply(&pending_reply, reply_tx).unwrap();
+        let (event_tx, event_rx) = sync_mpsc::channel();
+
+        serve_pending_paste(&pending_reply, &event_tx, b"from-test".to_vec());
+
+        assert_eq!(reply_rx.recv().unwrap(), b"from-test");
+        assert!(event_rx.try_recv().is_err());
     }
 
-    #[tokio::test]
-    #[ignore]
-    async fn macos_backend_writes_and_observes_clipboard() {
-        let backend = MacosBackend::new().unwrap();
-        let (cmds, mut events) = backend.start();
+    #[test]
+    fn helper_serve_without_pending_reply_degrades() {
+        let pending_reply = new_pending_paste_reply();
+        let (event_tx, event_rx) = sync_mpsc::channel();
 
-        cmds.send(BackendCmd::PlacePromise).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if std::env::var("CI").is_err() {
-            let paste = tokio::spawn(async {
-                tokio::process::Command::new("pbpaste")
-                    .output()
-                    .await
-                    .unwrap()
-                    .stdout
-            });
+        serve_pending_paste(&pending_reply, &event_tx, b"unexpected".to_vec());
 
-            match timeout(Duration::from_secs(3), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-            {
-                BackendEvent::PasteRequested => {}
-                _ => panic!("unexpected backend event"),
-            }
-            cmds.send(BackendCmd::ServePaste(b"from-test".to_vec()))
-                .await
-                .unwrap();
-            assert_eq!(
-                timeout(Duration::from_secs(3), paste)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                b"from-test"
-            );
-        }
+        assert_eq!(
+            event_rx.recv().unwrap(),
+            HelperEvent::Degraded("received ServePaste without a pending request".to_owned())
+        );
+    }
 
-        pbcopy(b"from-pbcopy");
-        let event = timeout(Duration::from_secs(3), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        match event {
-            BackendEvent::Changed { content } => assert_eq!(content, b"from-pbcopy"),
-            _ => panic!("unexpected backend event"),
-        }
+    #[test]
+    fn helper_serve_with_disconnected_reply_degrades() {
+        let (reply_tx, reply_rx) = sync_mpsc::channel();
+        drop(reply_rx);
+        let pending_reply = new_pending_paste_reply();
+        install_pending_reply(&pending_reply, reply_tx).unwrap();
+        let (event_tx, event_rx) = sync_mpsc::channel();
+
+        serve_pending_paste(&pending_reply, &event_tx, b"from-test".to_vec());
+
+        assert_eq!(
+            event_rx.recv().unwrap(),
+            HelperEvent::Degraded("paste fulfillment receiver disconnected".to_owned())
+        );
+    }
+
+    #[test]
+    fn helper_second_pending_reply_is_rejected_without_replacing_first() {
+        let pending_reply = new_pending_paste_reply();
+        let (first_tx, first_rx) = sync_mpsc::channel();
+        let first_token = install_pending_reply(&pending_reply, first_tx).unwrap();
+        let (second_tx, _second_rx) = sync_mpsc::channel();
+
+        assert_eq!(
+            install_pending_reply(&pending_reply, second_tx),
+            Err(InstallPendingReplyError::AlreadyPending)
+        );
+        assert!(!clear_pending_reply_if_matches(
+            &pending_reply,
+            PasteRequestToken(first_token.0.wrapping_add(1))
+        ));
+
+        let (event_tx, event_rx) = sync_mpsc::channel();
+        serve_pending_paste(&pending_reply, &event_tx, b"first".to_vec());
+        assert_eq!(first_rx.recv().unwrap(), b"first");
+        assert!(event_rx.try_recv().is_err());
+
+        let (third_tx, _third_rx) = sync_mpsc::channel();
+        let third_token = install_pending_reply(&pending_reply, third_tx).unwrap();
+        assert!(!clear_pending_reply_if_matches(&pending_reply, first_token));
+        assert!(clear_pending_reply_if_matches(&pending_reply, third_token));
     }
 }
