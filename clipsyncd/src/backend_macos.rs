@@ -57,7 +57,18 @@ fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
 
     let mut payload = vec![0_u8; length as usize];
     reader.read_exact(&mut payload)?;
-    postcard::from_bytes(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    let (value, remainder) = postcard::take_from_bytes(&payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if !remainder.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "helper frame contains {} trailing payload bytes",
+                remainder.len()
+            ),
+        ));
+    }
+    Ok(value)
 }
 
 #[allow(dead_code)]
@@ -419,6 +430,19 @@ mod tests {
 
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn helper_frame_rejects_trailing_payload_bytes() {
+        let mut payload = postcard::to_allocvec(&HelperCommand::Shutdown).unwrap();
+        payload.push(0xff);
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+
+        let err = read_frame::<_, HelperCommand>(&mut Cursor::new(frame)).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("trailing"));
     }
 
     #[test]
