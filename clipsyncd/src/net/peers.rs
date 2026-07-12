@@ -84,6 +84,9 @@ const PROD_PING_INTERVAL: Duration = Duration::from_secs(10);
 const PROD_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSPORT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const SEND_TO_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Events surfaced to the rest of the daemon. `Ping`/`Pong` are handled
 /// internally by the connection task and never appear here.
@@ -152,7 +155,9 @@ impl PeerManager {
             roster,
             peers: HashMap::new(),
             addrs: HashMap::new(),
-            dialing: HashSet::new(),
+            dialing: HashMap::new(),
+            revoked: HashSet::new(),
+            retired_generations: HashMap::new(),
             events_tx,
             conn_evt_tx,
             pairing_tx,
@@ -179,18 +184,22 @@ impl PeerManagerHandle {
     /// Broadcasts `msg` to all currently connected peers. Best-effort: a
     /// peer whose outbound queue is full is skipped rather than blocking.
     pub async fn broadcast(&self, msg: Message) {
-        let _ = self.cmd_tx.send(Command::Broadcast(msg)).await;
+        let _ = self.cmd_tx.try_send(Command::Broadcast(msg));
     }
 
     /// Sends `msg` to a single connected peer.
     pub async fn send_to(&self, peer: DeviceId, msg: Message) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Command::SendTo(peer, msg, tx))
-            .await
-            .map_err(|_| anyhow!("peer manager has shut down"))?;
-        rx.await
-            .map_err(|_| anyhow!("peer manager has shut down"))?
+        tokio::time::timeout(SEND_TO_TIMEOUT, async {
+            self.cmd_tx
+                .send(Command::SendTo(peer, msg, tx))
+                .await
+                .map_err(|_| anyhow!("peer manager has shut down"))?;
+            rx.await
+                .map_err(|_| anyhow!("peer manager has shut down"))?
+        })
+        .await
+        .map_err(|_| anyhow!("sending to peer {} timed out", hex::encode(peer)))?
     }
 
     /// Tells the manager about a candidate address for `peer` (typically
@@ -198,6 +207,15 @@ impl PeerManagerHandle {
     /// side of the pair; otherwise the address is recorded but unused.
     pub async fn add_peer_addr(&self, peer: DeviceId, addr: SocketAddr) {
         let _ = self.cmd_tx.send(Command::AddPeerAddr(peer, addr)).await;
+    }
+
+    pub async fn remove_peer(&self, peer: DeviceId) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::RemovePeer(peer, tx))
+            .await
+            .map_err(|_| anyhow!("peer manager has shut down"))?;
+        rx.await.map_err(|_| anyhow!("peer manager has shut down"))
     }
 
     /// Currently connected peers.
@@ -226,6 +244,7 @@ enum Command {
     Broadcast(Message),
     SendTo(DeviceId, Message, oneshot::Sender<Result<()>>),
     AddPeerAddr(DeviceId, SocketAddr),
+    RemovePeer(DeviceId, oneshot::Sender<()>),
     Connected(oneshot::Sender<Vec<DeviceId>>),
 }
 
@@ -234,7 +253,7 @@ enum Command {
 enum ConnEvent {
     Established {
         peer: DeviceId,
-        outbound_tx: mpsc::Sender<Message>,
+        outbound_tx: mpsc::Sender<OutboundMessage>,
         generation: u64,
     },
     Received {
@@ -250,8 +269,13 @@ enum ConnEvent {
 
 /// State for one currently-connected peer, as tracked by the manager task.
 struct PeerState {
-    outbound_tx: mpsc::Sender<Message>,
+    outbound_tx: mpsc::Sender<OutboundMessage>,
     generation: u64,
+}
+
+struct OutboundMessage {
+    message: Message,
+    completion: Option<oneshot::Sender<Result<()>>>,
 }
 
 /// All state owned exclusively by the manager task.
@@ -260,17 +284,14 @@ struct Inner {
     identity: Identity,
     roster: Arc<Mutex<Roster>>,
     peers: HashMap<DeviceId, PeerState>,
-    /// Known candidate addresses, recorded from `add_peer_addr`. Currently
-    /// write-mostly: the dial decision is made (and the address captured
-    /// into the spawned dial loop) at the moment `add_peer_addr` first
-    /// arrives for a peer we're responsible for dialing. Kept as manager
-    /// state per the plan ("central task owns ... the known-address map")
-    /// and as the natural place a future address-refresh policy would read
-    /// from.
+    /// Latest candidate address for each peer. A changed address restarts the
+    /// responsible side's dial loop with the new destination.
     addrs: HashMap<DeviceId, SocketAddr>,
     /// Peers for which a dial-loop task has already been spawned, so a
     /// repeated `add_peer_addr` doesn't spawn a second one.
-    dialing: HashSet<DeviceId>,
+    dialing: HashMap<DeviceId, JoinHandle<()>>,
+    revoked: HashSet<DeviceId>,
+    retired_generations: HashMap<DeviceId, u64>,
     events_tx: mpsc::Sender<PeerEvent>,
     conn_evt_tx: mpsc::Sender<ConnEvent>,
     pairing_tx: mpsc::Sender<TcpStream>,
@@ -300,41 +321,70 @@ impl Inner {
         self.background_tasks.push(handle);
     }
 
-    fn handle_command(&mut self, cmd: Command) {
+    async fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::Broadcast(msg) => {
                 for state in self.peers.values() {
-                    let _ = state.outbound_tx.try_send(msg.clone());
+                    let _ = state.outbound_tx.try_send(OutboundMessage {
+                        message: msg.clone(),
+                        completion: None,
+                    });
                 }
             }
             Command::SendTo(peer, msg, reply) => {
-                let result = match self.peers.get(&peer) {
-                    Some(state) => state.outbound_tx.try_send(msg).map_err(|_| {
-                        anyhow!(
+                let Some(state) = self.peers.get(&peer) else {
+                    let _ = reply.send(Err(anyhow!("peer {} is not connected", hex::encode(peer))));
+                    return;
+                };
+                if let Err(error) = state.outbound_tx.try_send(OutboundMessage {
+                    message: msg,
+                    completion: Some(reply),
+                }) {
+                    if let Some(reply) = error.into_inner().completion {
+                        let _ = reply.send(Err(anyhow!(
                             "outbound queue to peer {} is full or closing",
                             hex::encode(peer)
-                        )
-                    }),
-                    None => Err(anyhow!("peer {} is not connected", hex::encode(peer))),
-                };
-                let _ = reply.send(result);
+                        )));
+                    }
+                }
             }
-            Command::AddPeerAddr(peer, addr) => self.handle_add_peer_addr(peer, addr),
+            Command::AddPeerAddr(peer, addr) => self.handle_add_peer_addr(peer, addr).await,
+            Command::RemovePeer(peer, reply) => {
+                self.handle_remove_peer(peer).await;
+                let _ = reply.send(());
+            }
             Command::Connected(reply) => {
                 let _ = reply.send(self.peers.keys().copied().collect());
             }
         }
     }
 
-    fn handle_add_peer_addr(&mut self, peer: DeviceId, addr: SocketAddr) {
-        self.addrs.insert(peer, addr);
+    async fn handle_add_peer_addr(&mut self, peer: DeviceId, addr: SocketAddr) {
+        let previous = self.addrs.insert(peer, addr);
+        self.revoked.remove(&peer);
+        let address_changed = previous.is_some_and(|previous| previous != addr);
+        if address_changed {
+            if let Some(task) = self.dialing.remove(&peer) {
+                task.abort();
+            }
+            if let Some(state) = self.peers.remove(&peer) {
+                self.retired_generations
+                    .entry(peer)
+                    .and_modify(|generation| *generation = (*generation).max(state.generation))
+                    .or_insert(state.generation);
+                let _ = self.events_tx.send(PeerEvent::Disconnected(peer)).await;
+            }
+        }
         if peer == self.my_id || self.my_id > peer {
             // Either bogus (our own id) or we're the higher-id side of this
             // pair: per the dial rule, we wait to be dialed instead.
             return;
         }
-        if !self.dialing.insert(peer) {
-            return; // a dial loop for this peer is already running
+        if previous == Some(addr) && self.dialing.contains_key(&peer) {
+            return;
+        }
+        if let Some(task) = self.dialing.remove(&peer) {
+            task.abort();
         }
         let handle = tokio::spawn(run_dial_loop(
             peer,
@@ -348,7 +398,18 @@ impl Inner {
             self.gen_counter.clone(),
             self.bytes_sent.clone(),
         ));
-        self.track_task(handle);
+        self.dialing.insert(peer, handle);
+    }
+
+    async fn handle_remove_peer(&mut self, peer: DeviceId) {
+        self.revoked.insert(peer);
+        self.addrs.remove(&peer);
+        if let Some(task) = self.dialing.remove(&peer) {
+            task.abort();
+        }
+        if self.peers.remove(&peer).is_some() {
+            let _ = self.events_tx.send(PeerEvent::Disconnected(peer)).await;
+        }
     }
 
     fn spawn_incoming(&mut self, stream: TcpStream) {
@@ -368,14 +429,11 @@ impl Inner {
                 return;
             }
 
-            // Held for the duration of the handshake (accept()'s signature
-            // takes a plain `&Roster`, so the lock can't be released
-            // mid-call). A slow or malicious inbound connection therefore
-            // delays other roster readers for as long as its handshake
-            // takes; see task report for discussion.
-            let roster_guard = roster.lock().await;
-            let accepted = noise_accept(stream, &identity, &roster_guard).await;
-            drop(roster_guard);
+            // Copy verifier data before I/O so a stalled handshake cannot
+            // block roster reads or control operations.
+            let trusted_devices = roster.lock().await.trusted_device_ids();
+            let accepted =
+                bounded_noise_accept(stream, &identity, trusted_devices, HANDSHAKE_TIMEOUT).await;
 
             match accepted {
                 Ok((channel, peer)) => {
@@ -406,6 +464,18 @@ impl Inner {
                 outbound_tx,
                 generation,
             } => {
+                if self.revoked.contains(&peer) {
+                    drop(outbound_tx);
+                    return;
+                }
+                if self
+                    .retired_generations
+                    .get(&peer)
+                    .is_some_and(|retired| generation <= *retired)
+                {
+                    drop(outbound_tx);
+                    return;
+                }
                 match self.peers.get(&peer) {
                     None => {
                         // Brand-new peer: store it and surface Connected.
@@ -453,6 +523,9 @@ impl Inner {
                 // messages don't leak through mid-handover.
                 let live = matches!(self.peers.get(&peer), Some(s) if s.generation == generation);
                 if live {
+                    if self.revoked.contains(&peer) {
+                        return;
+                    }
                     let _ = self
                         .events_tx
                         .send(PeerEvent::Received { from: peer, msg })
@@ -487,7 +560,7 @@ async fn run_manager(
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(cmd) => inner.handle_command(cmd),
+                    Some(cmd) => inner.handle_command(cmd).await,
                     None => break, // every handle dropped: shut down
                 }
             }
@@ -504,6 +577,32 @@ async fn run_manager(
     for task in inner.background_tasks.drain(..) {
         task.abort();
     }
+    for (_, task) in inner.dialing.drain() {
+        task.abort();
+    }
+}
+
+async fn bounded_noise_accept<S>(
+    stream: S,
+    identity: &Identity,
+    trusted_devices: HashSet<DeviceId>,
+    timeout: Duration,
+) -> Result<(SecureChannel<S>, DeviceId)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, noise_accept(stream, identity, &trusted_devices))
+        .await
+        .map_err(|_| anyhow!("Noise accept handshake timed out"))?
+}
+
+async fn bounded_transport_write<F>(write: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    tokio::time::timeout(TRANSPORT_WRITE_TIMEOUT, write)
+        .await
+        .map_err(|_| anyhow!("transport write timed out"))?
 }
 
 /// Peeks (without consuming) up to the first 4 bytes of `stream`, retrying
@@ -538,7 +637,7 @@ async fn run_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(64);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundMessage>(64);
     if conn_evt_tx
         .send(ConnEvent::Established {
             peer,
@@ -569,13 +668,26 @@ async fn run_connection<S>(
         tokio::select! {
             maybe_msg = outbound_rx.recv() => {
                 match maybe_msg {
-                    Some(msg) => {
-                        let payload_len = clipsync_proto::encode(&msg).len() as u64;
-                        if channel.send(&msg).await.is_err() {
-                            break;
+                    Some(outbound) => {
+                        let payload_len = clipsync_proto::encode(&outbound.message).len() as u64;
+                        match bounded_transport_write(channel.send(&outbound.message)).await {
+                            Ok(()) => {
+                                bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
+                                last_traffic = Instant::now();
+                                if let Some(completion) = outbound.completion {
+                                    let _ = completion.send(Ok(()));
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(completion) = outbound.completion {
+                                    let _ = completion.send(Err(anyhow!(
+                                        "sending to peer {} failed: {error}",
+                                        hex::encode(peer)
+                                    )));
+                                }
+                                break;
+                            }
                         }
-                        bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
-                        last_traffic = Instant::now();
                     }
                     None => break, // superseded or manager shut down
                 }
@@ -584,7 +696,7 @@ async fn run_connection<S>(
                 match recv_result {
                     Ok(Message::Ping) => {
                         last_recv = Instant::now();
-                        if channel.send(&Message::Pong).await.is_err() {
+                        if bounded_transport_write(channel.send(&Message::Pong)).await.is_err() {
                             break;
                         }
                         bytes_sent.fetch_add(
@@ -621,7 +733,7 @@ async fn run_connection<S>(
                 break;
             }
             _ = tokio::time::sleep_until(ping_at) => {
-                if channel.send(&Message::Ping).await.is_err() {
+                if bounded_transport_write(channel.send(&Message::Ping)).await.is_err() {
                     break;
                 }
                 bytes_sent.fetch_add(
@@ -630,6 +742,16 @@ async fn run_connection<S>(
                 );
                 last_traffic = Instant::now();
             }
+        }
+    }
+
+    outbound_rx.close();
+    while let Some(outbound) = outbound_rx.recv().await {
+        if let Some(completion) = outbound.completion {
+            let _ = completion.send(Err(anyhow!(
+                "connection to peer {} closed before send",
+                hex::encode(peer)
+            )));
         }
     }
 
@@ -670,7 +792,14 @@ async fn run_dial_loop(
         };
 
         match TcpStream::connect(addr).await {
-            Ok(stream) => match noise_connect(stream, &identity, remote_public).await {
+            Ok(stream) => match tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                noise_connect(stream, &identity, remote_public),
+            )
+            .await
+            .map_err(|_| anyhow!("Noise connect handshake timed out"))
+            .and_then(|result| result)
+            {
                 Ok(channel) => {
                     // A completed handshake is a success: reset the backoff
                     // so that if this connection later dies we reconnect
@@ -836,9 +965,8 @@ mod tests {
                     break;
                 };
                 let _ = acc_tx.send(std::time::Instant::now()).await;
-                let guard = roster_knowing_m.lock().await;
-                let res = noise_accept(stream, &peer_identity, &guard).await;
-                drop(guard);
+                let trusted = roster_knowing_m.lock().await.trusted_device_ids();
+                let res = noise_accept(stream, &peer_identity, &trusted).await;
                 drop(res); // drop channel + stream => peer disconnects
             }
         });
@@ -902,5 +1030,303 @@ mod tests {
         // Never surfaced as a PeerEvent.
         let res = tokio::time::timeout(StdDuration::from_millis(100), evs.recv()).await;
         assert!(res.is_err(), "PAIR stream must not produce a PeerEvent");
+    }
+
+    #[tokio::test]
+    async fn removing_peer_revokes_live_channel_and_dial_state() {
+        let identity = Identity::generate();
+        let peer = Identity::generate();
+        let roster = single_entry_roster(&peer);
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let (conn_evt_tx, _conn_evt_rx) = mpsc::channel(8);
+        let (pairing_tx, _pairing_rx) = mpsc::channel(1);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(1);
+        let dial = tokio::spawn(std::future::pending::<()>());
+        let mut inner = Inner {
+            my_id: identity.device_id(),
+            identity,
+            roster,
+            peers: HashMap::from([(
+                peer.device_id(),
+                PeerState {
+                    outbound_tx,
+                    generation: 1,
+                },
+            )]),
+            addrs: HashMap::from([(peer.device_id(), "127.0.0.1:9".parse().unwrap())]),
+            dialing: HashMap::from([(peer.device_id(), dial)]),
+            revoked: HashSet::new(),
+            retired_generations: HashMap::new(),
+            events_tx,
+            conn_evt_tx,
+            pairing_tx,
+            ping_interval: PROD_PING_INTERVAL,
+            silence_timeout: PROD_SILENCE_TIMEOUT,
+            initial_backoff: INITIAL_BACKOFF,
+            gen_counter: Arc::new(AtomicU64::new(2)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            background_tasks: Vec::new(),
+        };
+
+        inner.handle_remove_peer(peer.device_id()).await;
+
+        assert!(!inner.peers.contains_key(&peer.device_id()));
+        assert!(!inner.addrs.contains_key(&peer.device_id()));
+        assert!(!inner.dialing.contains_key(&peer.device_id()));
+        assert!(inner.revoked.contains(&peer.device_id()));
+        assert!(outbound_rx.recv().await.is_none());
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(PeerEvent::Disconnected(id)) if id == peer.device_id()
+        ));
+    }
+
+    #[tokio::test]
+    async fn changed_address_restarts_existing_dial_loop() {
+        let (identity, peer) = loop {
+            let a = Identity::generate();
+            let b = Identity::generate();
+            if a.device_id() < b.device_id() {
+                break (a, b);
+            }
+        };
+        let roster = single_entry_roster(&peer);
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let (conn_evt_tx, _conn_evt_rx) = mpsc::channel(8);
+        let (pairing_tx, _pairing_rx) = mpsc::channel(1);
+        let mut inner = Inner {
+            my_id: identity.device_id(),
+            identity,
+            roster,
+            peers: HashMap::new(),
+            addrs: HashMap::new(),
+            dialing: HashMap::new(),
+            revoked: HashSet::new(),
+            retired_generations: HashMap::new(),
+            events_tx,
+            conn_evt_tx,
+            pairing_tx,
+            ping_interval: PROD_PING_INTERVAL,
+            silence_timeout: PROD_SILENCE_TIMEOUT,
+            initial_backoff: INITIAL_BACKOFF,
+            gen_counter: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            background_tasks: Vec::new(),
+        };
+
+        inner
+            .handle_add_peer_addr(peer.device_id(), "127.0.0.1:9".parse().unwrap())
+            .await;
+        let first = inner.dialing[&peer.device_id()].abort_handle();
+        inner
+            .handle_add_peer_addr(peer.device_id(), "127.0.0.1:10".parse().unwrap())
+            .await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(
+            inner.addrs[&peer.device_id()],
+            "127.0.0.1:10".parse().unwrap()
+        );
+        assert!(first.is_finished());
+        assert!(inner.dialing.contains_key(&peer.device_id()));
+    }
+
+    #[tokio::test]
+    async fn stalled_noise_accept_is_bounded_without_holding_roster_lock() {
+        let identity = Identity::generate();
+        let roster = single_entry_roster(&Identity::generate());
+        let trusted = {
+            let guard = roster.lock().await;
+            guard.trusted_device_ids()
+        };
+        let (_client, server) = tokio::io::duplex(64);
+
+        let result =
+            bounded_noise_accept(server, &identity, trusted, Duration::from_millis(10)).await;
+        let Err(error) = result else {
+            panic!("stalled handshake unexpectedly succeeded")
+        };
+        assert!(error.to_string().contains("timed out"));
+        assert!(roster.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn send_to_waits_for_transport_write_result() {
+        let identity = Identity::generate();
+        let peer = Identity::generate();
+        let roster = single_entry_roster(&peer);
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let (conn_evt_tx, _conn_evt_rx) = mpsc::channel(8);
+        let (pairing_tx, _pairing_rx) = mpsc::channel(1);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(1);
+        let mut inner = Inner {
+            my_id: identity.device_id(),
+            identity,
+            roster,
+            peers: HashMap::from([(
+                peer.device_id(),
+                PeerState {
+                    outbound_tx,
+                    generation: 1,
+                },
+            )]),
+            addrs: HashMap::new(),
+            dialing: HashMap::new(),
+            revoked: HashSet::new(),
+            retired_generations: HashMap::new(),
+            events_tx,
+            conn_evt_tx,
+            pairing_tx,
+            ping_interval: PROD_PING_INTERVAL,
+            silence_timeout: PROD_SILENCE_TIMEOUT,
+            initial_backoff: INITIAL_BACKOFF,
+            gen_counter: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            background_tasks: Vec::new(),
+        };
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+
+        inner
+            .handle_command(Command::SendTo(peer.device_id(), Message::Ping, reply_tx))
+            .await;
+
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let outbound = outbound_rx.recv().await.unwrap();
+        assert_eq!(outbound.message, Message::Ping);
+        outbound.completion.unwrap().send(Ok(())).unwrap();
+        assert!(reply_rx.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn stalled_transport_completion_is_bounded_for_core_caller() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (_pairing_tx, pairing_rx) = mpsc::channel(1);
+        let handle = PeerManagerHandle {
+            cmd_tx,
+            pairing_rx: Arc::new(Mutex::new(pairing_rx)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+        };
+        let manager = tokio::spawn(async move {
+            let Some(Command::SendTo(_, _, completion)) = cmd_rx.recv().await else {
+                panic!("expected SendTo")
+            };
+            let _completion = completion;
+            std::future::pending::<()>().await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            handle.send_to([7; 32], Message::Ping),
+        )
+        .await;
+        manager.abort();
+
+        let result = result.expect("send_to exceeded the clipboard fetch budget");
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn broadcast_does_not_wait_on_saturated_manager_queue() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        cmd_tx.try_send(Command::Broadcast(Message::Ping)).unwrap();
+        let (_pairing_tx, pairing_rx) = mpsc::channel(1);
+        let handle = PeerManagerHandle {
+            cmd_tx,
+            pairing_rx: Arc::new(Mutex::new(pairing_rx)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+        };
+
+        tokio::time::timeout(Duration::from_millis(50), handle.broadcast(Message::Ping))
+            .await
+            .expect("broadcast blocked on manager backpressure");
+    }
+
+    #[tokio::test]
+    async fn stalled_keepalive_write_returns_to_liveness_loop() {
+        let result = bounded_transport_write(std::future::pending::<Result<()>>()).await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn live_address_change_emits_disconnect_then_connected_generation() {
+        let (identity, peer) = loop {
+            let a = Identity::generate();
+            let b = Identity::generate();
+            if a.device_id() < b.device_id() {
+                break (a, b);
+            }
+        };
+        let roster = single_entry_roster(&peer);
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let (conn_evt_tx, _conn_evt_rx) = mpsc::channel(8);
+        let (pairing_tx, _pairing_rx) = mpsc::channel(1);
+        let (old_tx, mut old_rx) = mpsc::channel(1);
+        let dial = tokio::spawn(std::future::pending::<()>());
+        let mut inner = Inner {
+            my_id: identity.device_id(),
+            identity,
+            roster,
+            peers: HashMap::from([(
+                peer.device_id(),
+                PeerState {
+                    outbound_tx: old_tx,
+                    generation: 1,
+                },
+            )]),
+            addrs: HashMap::from([(peer.device_id(), "127.0.0.1:9".parse().unwrap())]),
+            dialing: HashMap::from([(peer.device_id(), dial)]),
+            revoked: HashSet::new(),
+            retired_generations: HashMap::new(),
+            events_tx,
+            conn_evt_tx,
+            pairing_tx,
+            ping_interval: PROD_PING_INTERVAL,
+            silence_timeout: PROD_SILENCE_TIMEOUT,
+            initial_backoff: INITIAL_BACKOFF,
+            gen_counter: Arc::new(AtomicU64::new(2)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            background_tasks: Vec::new(),
+        };
+
+        inner
+            .handle_add_peer_addr(peer.device_id(), "127.0.0.1:10".parse().unwrap())
+            .await;
+        assert!(old_rx.recv().await.is_none());
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(PeerEvent::Disconnected(id)) if id == peer.device_id()
+        ));
+
+        let (stale_tx, _stale_rx) = mpsc::channel(1);
+        inner
+            .handle_conn_event(ConnEvent::Established {
+                peer: peer.device_id(),
+                outbound_tx: stale_tx,
+                generation: 1,
+            })
+            .await;
+        assert!(!inner.peers.contains_key(&peer.device_id()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), events_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let (new_tx, _new_rx) = mpsc::channel(1);
+        inner
+            .handle_conn_event(ConnEvent::Established {
+                peer: peer.device_id(),
+                outbound_tx: new_tx,
+                generation: 2,
+            })
+            .await;
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(PeerEvent::Connected(id)) if id == peer.device_id()
+        ));
+        assert_eq!(inner.peers[&peer.device_id()].generation, 2);
     }
 }

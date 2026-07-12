@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 /// backend's `Changed` echoes: fulfill A, then fulfill B before the Changed(A)
 /// echo is delivered — both echoes must still be recognized and suppressed.
 const FULFILLED_RING_CAPACITY: usize = 8;
+const FULFILLMENT_MARKER_TTL_MS: u64 = 5_000;
 
 /// A remote peer's clipboard announcement, decoded from `Message::Announce`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,31 @@ pub struct AnnounceData {
     pub timestamp_ms: u64,
     pub content_hash: [u8; 32],
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAnnounceDisposition {
+    Ignore,
+    CaptureSnapshot,
+    ReuseSnapshot,
+}
+
+#[derive(Clone)]
+struct LocalContent {
+    announcement: AnnounceData,
+    content: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingPaste {
+    generation: u64,
+    peer: DeviceId,
+    requested_seq: u64,
+}
+
+struct FulfillmentMarker {
+    hash: [u8; 32],
+    expires_at_ms: u64,
 }
 
 /// Side effects the engine wants performed. The caller executes these against
@@ -62,25 +88,35 @@ pub enum Action {
 ///   delayed echo survives a second fulfillment happening before it arrives;
 ///   each entry suppresses exactly one echo.
 pub struct Engine {
+    me: DeviceId,
     enabled: bool,
     my_seq: u64,
-    current: Option<(u64, Vec<u8>)>,
+    current: Option<LocalContent>,
+    winner: Option<(u64, DeviceId, u64)>,
     promised: Option<(DeviceId, AnnounceData)>,
+    queued_promise: Option<(DeviceId, AnnounceData)>,
     snapshot: Option<Vec<u8>>,
-    pending_paste: bool,
-    fulfilled_hashes: VecDeque<[u8; 32]>,
+    snapshot_captured: bool,
+    pending_paste: Option<PendingPaste>,
+    next_fetch_generation: u64,
+    fulfilled_hashes: VecDeque<FulfillmentMarker>,
 }
 
 impl Engine {
     /// Creates a new engine for device `me`. Starts enabled.
-    pub fn new(_me: DeviceId) -> Self {
+    pub fn new(me: DeviceId) -> Self {
         Engine {
+            me,
             enabled: true,
             my_seq: 0,
             current: None,
+            winner: None,
             promised: None,
+            queued_promise: None,
             snapshot: None,
-            pending_paste: false,
+            snapshot_captured: false,
+            pending_paste: None,
+            next_fetch_generation: 0,
             fulfilled_hashes: VecDeque::with_capacity(FULFILLED_RING_CAPACITY),
         }
     }
@@ -92,8 +128,10 @@ impl Engine {
             self.fulfilled_hashes.clear();
         }
         if !on && self.promised.take().is_some() {
+            self.queued_promise = None;
             self.snapshot = None;
-            self.pending_paste = false;
+            self.snapshot_captured = false;
+            self.pending_paste = None;
             vec![Action::ClearPromise]
         } else {
             vec![]
@@ -106,14 +144,17 @@ impl Engine {
 
     /// The user copied `content` locally at `now_ms`.
     pub fn on_local_copy(&mut self, content: Vec<u8>, now_ms: u64) -> Vec<Action> {
-        if !self.enabled {
+        if !self.enabled || clipsync_proto::validate_content_len(content.len()).is_err() {
+            self.record_unretained_local_ownership(now_ms);
             return vec![];
         }
         let hash = *blake3::hash(&content).as_bytes();
+        self.fulfilled_hashes
+            .retain(|marker| now_ms < marker.expires_at_ms);
         if let Some(index) = self
             .fulfilled_hashes
             .iter()
-            .position(|fulfilled| *fulfilled == hash)
+            .position(|fulfilled| fulfilled.hash == hash)
         {
             // This is the clipboard "change" caused by our own ServePaste
             // resolving; suppress the reannounce exactly once.
@@ -122,17 +163,56 @@ impl Engine {
         }
         // A real local copy supersedes any remote promise we were holding.
         self.promised = None;
+        self.queued_promise = None;
         self.snapshot = None;
-        self.pending_paste = false;
+        self.snapshot_captured = false;
+        self.pending_paste = None;
         self.my_seq += 1;
         let size = content.len() as u64;
-        self.current = Some((self.my_seq, content));
-        vec![Action::Broadcast(Message::Announce {
+        let announcement = AnnounceData {
             seq: self.my_seq,
             timestamp_ms: now_ms,
             content_hash: hash,
             size,
-        })]
+        };
+        self.winner = Some((now_ms, self.me, self.my_seq));
+        self.current = Some(LocalContent {
+            announcement: announcement.clone(),
+            content,
+        });
+        vec![Action::Broadcast(announcement.into_message())]
+    }
+
+    fn record_unretained_local_ownership(&mut self, now_ms: u64) {
+        self.promised = None;
+        self.queued_promise = None;
+        self.snapshot = None;
+        self.snapshot_captured = false;
+        self.pending_paste = None;
+        self.current = None;
+        self.my_seq = self.my_seq.wrapping_add(1);
+        self.winner = Some((now_ms, self.me, self.my_seq));
+        self.fulfilled_hashes.clear();
+    }
+
+    pub fn remote_announce_disposition(
+        &self,
+        peer: DeviceId,
+        ann: &AnnounceData,
+    ) -> RemoteAnnounceDisposition {
+        if !self.enabled
+            || ann.size > clipsync_proto::MAX_CONTENT_BYTES as u64
+            || self
+                .winner
+                .is_some_and(|winner| (ann.timestamp_ms, peer, ann.seq) <= winner)
+        {
+            return RemoteAnnounceDisposition::Ignore;
+        }
+        if self.snapshot_captured {
+            RemoteAnnounceDisposition::ReuseSnapshot
+        } else {
+            RemoteAnnounceDisposition::CaptureSnapshot
+        }
     }
 
     /// A peer announced new clipboard content. `local_snapshot` is this
@@ -144,29 +224,36 @@ impl Engine {
         ann: AnnounceData,
         local_snapshot: Option<Vec<u8>>,
     ) -> Vec<Action> {
-        if !self.enabled {
+        let disposition = self.remote_announce_disposition(peer, &ann);
+        if disposition == RemoteAnnounceDisposition::Ignore {
             return vec![];
         }
-        let is_newer = match &self.promised {
-            None => true,
-            Some((cur_peer, cur_ann)) => {
-                (ann.timestamp_ms, peer) > (cur_ann.timestamp_ms, *cur_peer)
-            }
-        };
-        if !is_newer {
+        self.winner = Some((ann.timestamp_ms, peer, ann.seq));
+        if disposition == RemoteAnnounceDisposition::CaptureSnapshot {
+            self.snapshot = local_snapshot;
+            self.snapshot_captured = true;
+        }
+        if self.pending_paste.is_some() {
+            self.queued_promise = Some((peer, ann));
             return vec![];
         }
         self.promised = Some((peer, ann));
-        self.snapshot = local_snapshot;
-        self.pending_paste = false;
         vec![Action::PlacePromise]
     }
 
     /// The clipboard backend reports an app is pasting from our promise.
     pub fn on_paste_request(&mut self) -> Vec<Action> {
+        if self.pending_paste.is_some() {
+            return vec![];
+        }
         match &self.promised {
             Some((peer, ann)) => {
-                self.pending_paste = true;
+                self.next_fetch_generation = self.next_fetch_generation.wrapping_add(1);
+                self.pending_paste = Some(PendingPaste {
+                    generation: self.next_fetch_generation,
+                    peer: *peer,
+                    requested_seq: ann.seq,
+                });
                 vec![Action::Fetch {
                     peer: *peer,
                     seq: ann.seq,
@@ -178,10 +265,16 @@ impl Engine {
 
     /// A peer sent us `Fetch { seq }`. Build the reply.
     pub fn on_fetch(&self, _seq: u64) -> Message {
+        if !self.enabled {
+            return Message::FetchReply {
+                seq: self.my_seq,
+                content: None,
+            };
+        }
         match &self.current {
-            Some((seq, content)) => Message::FetchReply {
-                seq: *seq,
-                content: Some(content.clone()),
+            Some(current) => Message::FetchReply {
+                seq: current.announcement.seq,
+                content: Some(current.content.clone()),
             },
             None => Message::FetchReply {
                 seq: self.my_seq,
@@ -192,54 +285,129 @@ impl Engine {
 
     /// A peer replied to our `Fetch` with `content` for `seq`.
     pub fn on_fetch_reply(&mut self, seq: u64, content: Option<Vec<u8>>) -> Vec<Action> {
-        if !self.pending_paste {
-            return vec![];
-        }
-        let Some((_, ann)) = &self.promised else {
+        let Some(pending) = self.pending_paste else {
+            return Vec::new();
+        };
+        let now_ms = self.winner.map(|winner| winner.0).unwrap_or_default();
+        self.on_fetch_reply_from(pending.peer, seq, content, now_ms)
+    }
+
+    pub fn on_fetch_reply_from(
+        &mut self,
+        peer: DeviceId,
+        seq: u64,
+        content: Option<Vec<u8>>,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let Some(pending) = self.pending_paste else {
             return vec![];
         };
-        if ann.seq != seq {
+        if pending.peer != peer || seq < pending.requested_seq {
             return vec![];
         }
-        let serve_content = match content.or_else(|| self.snapshot.clone()) {
+        let content =
+            content.filter(|value| clipsync_proto::validate_content_len(value.len()).is_ok());
+        if content.is_some()
+            && self
+                .queued_promise
+                .as_ref()
+                .is_some_and(|(queued_peer, queued)| *queued_peer == peer && queued.seq <= seq)
+        {
+            self.queued_promise = None;
+        }
+        let used_remote_content = content.is_some();
+        let fallback = self
+            .snapshot_captured
+            .then(|| self.snapshot.clone().unwrap_or_default());
+        let serve_content = match content.or(fallback) {
             Some(c) => c,
             None => {
                 self.promised = None;
+                self.queued_promise = None;
                 self.snapshot = None;
-                self.pending_paste = false;
+                self.snapshot_captured = false;
+                self.pending_paste = None;
                 return vec![];
             }
         };
-        self.fulfill(serve_content)
+        self.fulfill(serve_content, now_ms, used_remote_content)
     }
 
     /// Our outstanding `Fetch` timed out.
     pub fn on_fetch_timeout(&mut self) -> Vec<Action> {
-        if !self.pending_paste {
+        let Some(pending) = self.pending_paste else {
+            return Vec::new();
+        };
+        let now_ms = self.winner.map(|winner| winner.0).unwrap_or_default();
+        self.on_fetch_timeout_for(pending.generation, now_ms)
+    }
+
+    pub fn pending_fetch_generation(&self) -> Option<u64> {
+        self.pending_paste.map(|pending| pending.generation)
+    }
+
+    pub fn on_fetch_timeout_for(&mut self, generation: u64, now_ms: u64) -> Vec<Action> {
+        if self
+            .pending_paste
+            .is_none_or(|pending| pending.generation != generation)
+        {
             return vec![];
         }
-        match self.snapshot.take() {
-            Some(s) => self.fulfill(s),
-            None => {
-                self.promised = None;
-                self.pending_paste = false;
-                vec![]
-            }
+        if self.snapshot_captured {
+            self.fulfill(self.snapshot.clone().unwrap_or_default(), now_ms, false)
+        } else {
+            self.promised = None;
+            self.queued_promise = None;
+            self.pending_paste = None;
+            self.snapshot_captured = false;
+            vec![]
         }
+    }
+
+    pub fn current_announcement(&self) -> Option<Message> {
+        if !self.enabled {
+            return None;
+        }
+        self.current
+            .as_ref()
+            .map(|current| current.announcement.clone().into_message())
     }
 
     /// Serve `content` to the pending paste, clear promise state, and arm
     /// loop-prevention for the local "change" event that follows.
-    fn fulfill(&mut self, content: Vec<u8>) -> Vec<Action> {
+    fn fulfill(&mut self, content: Vec<u8>, now_ms: u64, remote_content: bool) -> Vec<Action> {
         if self.fulfilled_hashes.len() == FULFILLED_RING_CAPACITY {
             self.fulfilled_hashes.pop_front();
         }
-        self.fulfilled_hashes
-            .push_back(*blake3::hash(&content).as_bytes());
-        self.promised = None;
-        self.snapshot = None;
-        self.pending_paste = false;
-        vec![Action::ServePaste(content)]
+        self.fulfilled_hashes.push_back(FulfillmentMarker {
+            hash: *blake3::hash(&content).as_bytes(),
+            expires_at_ms: now_ms.saturating_add(FULFILLMENT_MARKER_TTL_MS),
+        });
+        if remote_content {
+            self.current = None;
+        }
+        self.pending_paste = None;
+        let mut actions = vec![Action::ServePaste(content)];
+        if let Some(next) = self.queued_promise.take() {
+            self.promised = Some(next);
+            actions.push(Action::PlacePromise);
+        } else {
+            self.promised = None;
+            self.snapshot = None;
+            self.snapshot_captured = false;
+        }
+        actions
+    }
+}
+
+impl AnnounceData {
+    fn into_message(self) -> Message {
+        Message::Announce {
+            seq: self.seq,
+            timestamp_ms: self.timestamp_ms,
+            content_hash: self.content_hash,
+            size: self.size,
+        }
     }
 }
 
@@ -413,5 +581,299 @@ mod tests {
         assert_eq!(e.set_enabled(false), vec![Action::ClearPromise]);
         assert_eq!(e.on_local_copy(b"x".to_vec(), 1000), vec![]);
         assert_eq!(e.on_remote_announce([5; 32], ann(4, 3000, 8), None), vec![]);
+    }
+
+    #[test]
+    fn replacement_reuses_original_snapshot_without_materializing_owned_promise() {
+        let mut e = Engine::new([0; 32]);
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(1, 1000, 1)),
+            RemoteAnnounceDisposition::CaptureSnapshot
+        );
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), Some(b"original".to_vec()));
+
+        assert_eq!(
+            e.remote_announce_disposition([6; 32], &ann(1, 2000, 2)),
+            RemoteAnnounceDisposition::ReuseSnapshot
+        );
+        e.on_remote_announce([6; 32], ann(1, 2000, 2), None);
+        e.on_paste_request();
+
+        assert_eq!(
+            e.on_fetch_timeout_for(e.pending_fetch_generation().unwrap(), 2500),
+            vec![Action::ServePaste(b"original".to_vec())]
+        );
+    }
+
+    #[test]
+    fn global_winner_rejects_stale_remote_after_local_copy_and_fulfillment() {
+        let me = [9; 32];
+        let mut e = Engine::new(me);
+        e.on_local_copy(b"local".to_vec(), 3000);
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(20, 2000, 1)),
+            RemoteAnnounceDisposition::Ignore
+        );
+
+        e.on_remote_announce([5; 32], ann(21, 4000, 2), Some(b"local".to_vec()));
+        e.on_paste_request();
+        e.on_fetch_reply_from([5; 32], 21, Some(b"remote".to_vec()), 4100);
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(21, 4000, 2)),
+            RemoteAnnounceDisposition::Ignore
+        );
+    }
+
+    #[test]
+    fn winner_order_uses_sequence_after_timestamp_and_device() {
+        let mut e = Engine::new([0; 32]);
+        e.on_remote_announce([5; 32], ann(2, 1000, 1), Some(b"fallback".to_vec()));
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(1, 1000, 2)),
+            RemoteAnnounceDisposition::Ignore
+        );
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(3, 1000, 3)),
+            RemoteAnnounceDisposition::ReuseSnapshot
+        );
+    }
+
+    #[test]
+    fn stale_timeout_and_wrong_peer_reply_cannot_fulfill_new_paste() {
+        let mut e = Engine::new([0; 32]);
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), Some(b"fallback".to_vec()));
+        e.on_paste_request();
+        let first = e.pending_fetch_generation().unwrap();
+        assert_eq!(
+            e.on_fetch_reply_from([6; 32], 1, Some(b"wrong".to_vec()), 1100),
+            vec![]
+        );
+        assert_eq!(
+            e.on_fetch_timeout_for(first, 1300),
+            vec![Action::ServePaste(b"fallback".to_vec())]
+        );
+
+        e.on_remote_announce([5; 32], ann(2, 2000, 2), Some(b"fallback".to_vec()));
+        e.on_paste_request();
+        assert_ne!(e.pending_fetch_generation().unwrap(), first);
+        assert_eq!(e.on_fetch_timeout_for(first, 2300), vec![]);
+    }
+
+    #[test]
+    fn newer_reply_from_requested_peer_satisfies_stale_sequence_fetch() {
+        let mut e = Engine::new([0; 32]);
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), Some(b"fallback".to_vec()));
+        e.on_paste_request();
+        assert_eq!(
+            e.on_fetch_reply_from([5; 32], 2, Some(b"newer".to_vec()), 1100),
+            vec![Action::ServePaste(b"newer".to_vec())]
+        );
+    }
+
+    #[test]
+    fn announcement_during_fetch_is_queued_for_next_paste() {
+        let mut e = Engine::new([0; 32]);
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), Some(b"fallback".to_vec()));
+        e.on_paste_request();
+        assert_eq!(e.on_remote_announce([6; 32], ann(1, 2000, 2), None), vec![]);
+        assert_eq!(
+            e.on_fetch_reply_from([5; 32], 1, Some(b"first".to_vec()), 2100),
+            vec![Action::ServePaste(b"first".to_vec()), Action::PlacePromise]
+        );
+        assert_eq!(
+            e.on_paste_request(),
+            vec![Action::Fetch {
+                peer: [6; 32],
+                seq: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn fulfillment_marker_expires_before_identical_genuine_copy() {
+        let mut e = Engine::new([0; 32]);
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), None);
+        e.on_paste_request();
+        e.on_fetch_reply_from([5; 32], 1, Some(b"same".to_vec()), 1100);
+        assert_eq!(e.on_local_copy(b"same".to_vec(), 10_000).len(), 1);
+    }
+
+    #[test]
+    fn connected_peer_can_receive_current_announcement_metadata() {
+        let mut e = Engine::new([0; 32]);
+        let [Action::Broadcast(expected)] = &e.on_local_copy(b"current".to_vec(), 1234)[..] else {
+            panic!("expected one announcement")
+        };
+        assert_eq!(e.current_announcement(), Some(expected.clone()));
+    }
+
+    #[test]
+    fn oversized_local_content_is_not_announced_or_retained() {
+        let mut e = Engine::new([0; 32]);
+        assert_eq!(
+            e.on_local_copy(vec![0; clipsync_proto::MAX_CONTENT_BYTES + 1], 1000),
+            vec![]
+        );
+        assert_eq!(e.current_announcement(), None);
+    }
+
+    #[test]
+    fn oversized_remote_announcement_does_not_place_unfulfillable_promise() {
+        let mut e = Engine::new([0; 32]);
+        let oversized = AnnounceData {
+            seq: 1,
+            timestamp_ms: 1000,
+            content_hash: [1; 32],
+            size: clipsync_proto::MAX_CONTENT_BYTES as u64 + 1,
+        };
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &oversized),
+            RemoteAnnounceDisposition::Ignore
+        );
+        assert_eq!(
+            e.on_remote_announce([5; 32], oversized, Some(b"fallback".to_vec())),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn remote_fulfillment_revokes_superseded_local_fetch_content() {
+        let mut e = Engine::new([0; 32]);
+        e.on_local_copy(b"old-local".to_vec(), 1000);
+        e.on_remote_announce([5; 32], ann(7, 2000, 1), Some(b"old-local".to_vec()));
+        e.on_paste_request();
+        e.on_fetch_reply_from([5; 32], 7, Some(b"remote".to_vec()), 2100);
+
+        assert_eq!(e.current_announcement(), None);
+        assert_eq!(
+            e.on_fetch(1),
+            Message::FetchReply {
+                seq: 1,
+                content: None
+            }
+        );
+    }
+
+    #[test]
+    fn captured_empty_snapshot_is_reused_during_pending_paste_replacement() {
+        let mut e = Engine::new([0; 32]);
+        assert_eq!(
+            e.remote_announce_disposition([5; 32], &ann(1, 1000, 1)),
+            RemoteAnnounceDisposition::CaptureSnapshot
+        );
+        e.on_remote_announce([5; 32], ann(1, 1000, 1), None);
+        e.on_paste_request();
+
+        assert_eq!(
+            e.remote_announce_disposition([6; 32], &ann(1, 2000, 2)),
+            RemoteAnnounceDisposition::ReuseSnapshot
+        );
+        assert_eq!(e.on_remote_announce([6; 32], ann(1, 2000, 2), None), vec![]);
+        let generation = e.pending_fetch_generation().unwrap();
+        assert_eq!(
+            e.on_fetch_timeout_for(generation, 2300),
+            vec![Action::ServePaste(Vec::new()), Action::PlacePromise]
+        );
+        assert_eq!(
+            e.on_paste_request(),
+            vec![Action::Fetch {
+                peer: [6; 32],
+                seq: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn disabled_engine_neither_announces_on_reconnect_nor_serves_fetch() {
+        let mut e = Engine::new([0; 32]);
+        e.on_local_copy(b"retained".to_vec(), 1000);
+        e.set_enabled(false);
+
+        assert_eq!(e.current_announcement(), None);
+        assert_eq!(
+            e.on_fetch(1),
+            Message::FetchReply {
+                seq: 1,
+                content: None
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_copy_revokes_prior_content_promise_and_pending_fetch() {
+        let me = [9; 32];
+        let mut e = Engine::new(me);
+        e.on_local_copy(b"old-local".to_vec(), 1000);
+        e.on_remote_announce([5; 32], ann(7, 2000, 1), Some(b"old-local".to_vec()));
+        e.on_paste_request();
+        let pending = e.pending_fetch_generation().unwrap();
+
+        assert_eq!(
+            e.on_local_copy(vec![0; clipsync_proto::MAX_CONTENT_BYTES + 1], 3000),
+            vec![]
+        );
+        assert_eq!(e.current_announcement(), None);
+        assert_eq!(e.pending_fetch_generation(), None);
+        assert_eq!(e.on_fetch_timeout_for(pending, 3300), vec![]);
+        assert_eq!(
+            e.on_fetch(1),
+            Message::FetchReply {
+                seq: 2,
+                content: None
+            }
+        );
+        assert_eq!(
+            e.remote_announce_disposition([8; 32], &ann(99, 2500, 3)),
+            RemoteAnnounceDisposition::Ignore
+        );
+    }
+
+    #[test]
+    fn disabled_local_copy_revokes_stale_content_without_retaining_new_bytes() {
+        let mut e = Engine::new([9; 32]);
+        e.on_local_copy(b"old".to_vec(), 1000);
+        e.on_remote_announce([5; 32], ann(7, 2000, 1), Some(b"old".to_vec()));
+        e.on_paste_request();
+        let pending = e.pending_fetch_generation().unwrap();
+        e.set_enabled(false);
+
+        assert_eq!(
+            e.on_local_copy(b"private-while-disabled".to_vec(), 3000),
+            vec![]
+        );
+        e.set_enabled(true);
+
+        assert_eq!(e.current_announcement(), None);
+        assert_eq!(e.pending_fetch_generation(), None);
+        assert_eq!(e.on_fetch_timeout_for(pending, 3300), vec![]);
+        assert_eq!(
+            e.on_fetch(1),
+            Message::FetchReply {
+                seq: 2,
+                content: None
+            }
+        );
+        assert_eq!(
+            e.remote_announce_disposition([8; 32], &ann(99, 2500, 2)),
+            RemoteAnnounceDisposition::Ignore
+        );
+    }
+
+    #[test]
+    fn oversized_disabled_copy_has_the_same_revocation_semantics() {
+        let mut e = Engine::new([9; 32]);
+        e.on_local_copy(b"old".to_vec(), 1000);
+        e.set_enabled(false);
+        e.on_local_copy(vec![0; clipsync_proto::MAX_CONTENT_BYTES + 1], 3000);
+        e.set_enabled(true);
+
+        assert_eq!(e.current_announcement(), None);
+        assert_eq!(
+            e.on_fetch(1),
+            Message::FetchReply {
+                seq: 2,
+                content: None
+            }
+        );
     }
 }

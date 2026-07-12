@@ -2,7 +2,7 @@ use crate::backend::{BackendCmd, BackendEvent, ClipboardBackend};
 use crate::config::Config;
 use crate::control::{self, ControlBackend, ControlRequest};
 use crate::discovery::{Discovery, DiscoveryEvent};
-use crate::engine::{Action, AnnounceData, Engine};
+use crate::engine::{Action, AnnounceData, Engine, RemoteAnnounceDisposition};
 use crate::identity::Identity;
 use crate::net::pairing::{generate_code, pair_host, pair_join, PairPayload};
 use crate::net::peers::{PeerEvent, PeerManager, PeerManagerHandle};
@@ -12,7 +12,6 @@ use clipsync_proto::{DeviceId, Message};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -23,6 +22,7 @@ use tokio::task::JoinHandle;
 const FETCH_BUDGET: Duration = Duration::from_millis(300);
 const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 const MAX_PAIRING_FAILURES: u8 = 3;
+const PAIR_OPERATION_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub struct DaemonBuilder<B = ()> {
     config: Config,
@@ -68,6 +68,7 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
         let roster = Arc::new(Mutex::new(Roster::load_or_empty(
             self.config.data_dir.join("known_peers.json"),
         )?));
+        let control_listener = control::bind_control_socket(&self.config.socket_path).await?;
         let (backend_tx, backend_rx) = backend.start();
         let listen_addr = SocketAddr::from(([0, 0, 0, 0], self.config.listen_port));
         let (port, peer_handle, peer_rx) =
@@ -78,16 +79,24 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
             let (discovery, rx) = Discovery::start(device_id, &self.config.device_name, port)?;
             (Some(discovery), Some(rx))
         };
-        let (control_tx, control_rx) = mpsc::channel(64);
-        let control_task = tokio::spawn(control::serve(
-            self.config.socket_path.clone(),
-            ControlBackend {
-                requests: control_tx,
-            },
-        ));
-        wait_for_socket(&self.config.socket_path).await;
-
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (control_tx, control_rx) = mpsc::channel(64);
+        let control_cmd_tx = cmd_tx.clone();
+        let control_task = tokio::spawn(async move {
+            let result = control::serve_bound(
+                control_listener,
+                ControlBackend {
+                    requests: control_tx,
+                },
+            )
+            .await;
+            if let Err(error) = &result {
+                let _ = control_cmd_tx
+                    .send(DaemonCommand::ControlFailed(error.to_string()))
+                    .await;
+            }
+            result
+        });
         let pairing_bridge = spawn_pairing_bridge(peer_handle.clone(), cmd_tx.clone());
         let core = Core {
             config: self.config,
@@ -109,14 +118,24 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
             last_sync: None,
             last_error: None,
             pairing: None,
+            active_join: None,
+            next_pairing_generation: 0,
         };
-        let core_task = tokio::spawn(async move { core.run().await });
+        let (fatal_tx, fatal_rx) = mpsc::channel(1);
+        let core_task = tokio::spawn(async move {
+            let result = core.run().await;
+            if let Err(error) = &result {
+                let _ = fatal_tx.send(error.to_string()).await;
+            }
+            result
+        });
 
         Ok(DaemonHandle {
             port,
             device_id,
             cmd_tx,
             peer_handle,
+            fatal_rx,
             tasks: vec![control_task, pairing_bridge, core_task],
         })
     }
@@ -127,6 +146,7 @@ pub struct DaemonHandle {
     pub device_id: DeviceId,
     cmd_tx: mpsc::Sender<DaemonCommand>,
     peer_handle: PeerManagerHandle,
+    fatal_rx: mpsc::Receiver<String>,
     tasks: Vec<JoinHandle<Result<()>>>,
 }
 
@@ -137,6 +157,13 @@ impl DaemonHandle {
 
     pub fn bytes_sent(&self) -> u64 {
         self.peer_handle.bytes_sent()
+    }
+
+    pub async fn wait_for_failure(&mut self) -> String {
+        self.fatal_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| "daemon core stopped unexpectedly".to_owned())
     }
 
     pub async fn shutdown(mut self) {
@@ -164,16 +191,55 @@ struct LastSync {
 }
 
 struct PairingSession {
+    generation: u64,
     code: String,
     deadline: tokio::time::Instant,
     failed_attempts: u8,
 }
 
+impl PairingSession {
+    fn accepts_completion(&self, generation: u64, now: tokio::time::Instant) -> bool {
+        self.generation == generation && now < self.deadline
+    }
+}
+
+struct PairingOperation {
+    generation: u64,
+    deadline: tokio::time::Instant,
+}
+
+impl PairingOperation {
+    fn accepts_completion(&self, generation: u64, now: tokio::time::Instant) -> bool {
+        self.generation == generation && now < self.deadline
+    }
+}
+
 enum DaemonCommand {
     AddPeerAddr(DeviceId, SocketAddr),
     PairingStream(TcpStream),
-    FetchTimeout,
+    PairJoinFinished {
+        generation: u64,
+        device_id: DeviceId,
+        addr: SocketAddr,
+        result: Result<PairPayload>,
+        reply: oneshot::Sender<Value>,
+    },
+    PairHostFinished {
+        generation: u64,
+        result: Result<PairPayload>,
+    },
+    FetchTimeout(u64),
+    ControlFailed(String),
     Shutdown(oneshot::Sender<()>),
+}
+
+impl DaemonCommand {
+    fn fatal_error(&self) -> Option<anyhow::Error> {
+        match self {
+            Self::ControlFailed(message) => Some(anyhow!("control listener failed: {message}")),
+            _ => None,
+        }
+    }
 }
 
 struct Core {
@@ -196,6 +262,8 @@ struct Core {
     last_sync: Option<LastSync>,
     last_error: Option<String>,
     pairing: Option<PairingSession>,
+    active_join: Option<PairingOperation>,
+    next_pairing_generation: u64,
 }
 
 impl Core {
@@ -223,7 +291,11 @@ impl Core {
                 }
                 request = self.control_rx.recv() => {
                     if let Some((request, reply)) = request {
-                        let _ = reply.send(self.handle_control(request).await);
+                        if let ControlRequest::PairJoin { device_id, code } = request {
+                            self.start_join_pairing(device_id, code, reply).await;
+                        } else {
+                            let _ = reply.send(self.handle_control(request).await);
+                        }
                     } else {
                         break;
                     }
@@ -231,10 +303,31 @@ impl Core {
                 command = self.cmd_rx.recv() => {
                     match command {
                         Some(DaemonCommand::AddPeerAddr(id, addr)) => self.add_peer_addr(id, addr).await,
-                        Some(DaemonCommand::PairingStream(stream)) => self.handle_pairing_stream(stream).await,
-                        Some(DaemonCommand::FetchTimeout) => {
-                            let actions = self.engine.on_fetch_timeout();
-                            self.execute_actions(actions, None).await;
+                        Some(DaemonCommand::PairingStream(stream)) => self.start_host_pairing(stream).await,
+                        Some(DaemonCommand::PairJoinFinished { generation, device_id, addr, result, reply }) => {
+                            let response = self.finish_join_pairing(generation, device_id, addr, result).await;
+                            let _ = reply.send(response);
+                        }
+                        Some(DaemonCommand::PairHostFinished { generation, result }) => {
+                            self.finish_host_pairing(generation, result).await
+                        },
+                        Some(DaemonCommand::FetchTimeout(generation)) => {
+                            if self.engine.pending_fetch_generation() == Some(generation) {
+                                let actions = self.engine.on_fetch_timeout_for(generation, now_ms());
+                                let served = actions.iter().any(|action| matches!(action, Action::ServePaste(_)));
+                                if let Err(error) = self.execute_actions(actions).await {
+                                    self.last_error = Some(error.to_string());
+                                } else if served {
+                                    self.last_error = Some("clipboard fetch timed out; served local fallback".to_owned());
+                                } else {
+                                    self.last_error = Some("clipboard fetch timed out without fallback content".to_owned());
+                                }
+                            }
+                        }
+                        Some(command @ DaemonCommand::ControlFailed(_)) => {
+                            return Err(command
+                                .fatal_error()
+                                .expect("ControlFailed must be classified as fatal"));
                         }
                         Some(DaemonCommand::Shutdown(reply)) => {
                             let _ = reply.send(());
@@ -252,19 +345,30 @@ impl Core {
     async fn handle_backend_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::Changed { content } => {
-                let actions = self.engine.on_local_copy(content, now_ms());
-                self.execute_actions(actions, None).await;
+                let change = process_backend_change(&mut self.engine, content, now_ms());
+                if let Some(error) = change.size_error {
+                    self.last_error = Some(error);
+                }
+                if let Err(error) = self.execute_actions(change.actions).await {
+                    self.last_error = Some(error.to_string());
+                }
             }
             BackendEvent::PasteRequested => {
                 let actions = self.engine.on_paste_request();
                 if actions.iter().any(|a| matches!(a, Action::Fetch { .. })) {
+                    let generation = self
+                        .engine
+                        .pending_fetch_generation()
+                        .expect("Fetch action must have a generation");
                     let cmd_tx = self.cmd_tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(FETCH_BUDGET).await;
-                        let _ = cmd_tx.send(DaemonCommand::FetchTimeout).await;
+                        let _ = cmd_tx.send(DaemonCommand::FetchTimeout(generation)).await;
                     });
                 }
-                self.execute_actions(actions, None).await;
+                if let Err(error) = self.execute_actions(actions).await {
+                    self.last_error = Some(error.to_string());
+                }
             }
             BackendEvent::Degraded(message) => self.last_error = Some(message),
         }
@@ -274,6 +378,11 @@ impl Core {
         match event {
             PeerEvent::Connected(id) => {
                 self.connected.insert(id);
+                if let Some(announcement) = self.engine.current_announcement() {
+                    if let Err(error) = self.peer_handle.send_to(id, announcement).await {
+                        self.last_error = Some(error.to_string());
+                    }
+                }
             }
             PeerEvent::Disconnected(id) => {
                 self.connected.remove(&id);
@@ -285,48 +394,81 @@ impl Core {
                     content_hash,
                     size,
                 } => {
-                    let snapshot = self.read_current().await;
-                    let actions = self.engine.on_remote_announce(
-                        from,
-                        AnnounceData {
-                            seq,
-                            timestamp_ms,
-                            content_hash,
-                            size,
-                        },
-                        snapshot,
-                    );
-                    self.execute_actions(actions, Some(from)).await;
+                    let announcement = AnnounceData {
+                        seq,
+                        timestamp_ms,
+                        content_hash,
+                        size,
+                    };
+                    let disposition = self.engine.remote_announce_disposition(from, &announcement);
+                    if disposition != RemoteAnnounceDisposition::Ignore {
+                        let snapshot = if disposition == RemoteAnnounceDisposition::CaptureSnapshot
+                        {
+                            self.read_current().await
+                        } else {
+                            None
+                        };
+                        let actions = self.engine.on_remote_announce(from, announcement, snapshot);
+                        if let Err(error) = self.execute_actions(actions).await {
+                            self.last_error = Some(error.to_string());
+                        }
+                    }
                 }
                 Message::Fetch { seq } => {
                     let reply = self.engine.on_fetch(seq);
-                    if let Message::FetchReply {
-                        content: Some(_), ..
-                    } = &reply
-                    {
-                        self.last_sync = Some(LastSync {
-                            time_ms: now_ms(),
-                            direction: "out",
-                            peer: self.peer_name(&from).await,
-                        });
+                    let sent_content = matches!(
+                        &reply,
+                        Message::FetchReply {
+                            content: Some(_),
+                            ..
+                        }
+                    );
+                    match self.peer_handle.send_to(from, reply).await {
+                        Ok(()) if sent_content => {
+                            self.last_sync = Some(LastSync {
+                                time_ms: now_ms(),
+                                direction: "out",
+                                peer: self.peer_name(&from).await,
+                            });
+                            self.last_error = None;
+                        }
+                        Ok(()) => {}
+                        Err(error) => self.last_error = Some(error.to_string()),
                     }
-                    let _ = self.peer_handle.send_to(from, reply).await;
                 }
                 Message::FetchReply { seq, content } => {
-                    let actions = self.engine.on_fetch_reply(seq, content);
+                    let remote_content = content.as_ref().is_some_and(|value| {
+                        clipsync_proto::validate_content_len(value.len()).is_ok()
+                    });
+                    let actions = self
+                        .engine
+                        .on_fetch_reply_from(from, seq, content, now_ms());
                     let served = actions.iter().any(|a| matches!(a, Action::ServePaste(_)));
-                    self.execute_actions(actions, Some(from)).await;
-                    if served {
+                    let execution = self.execute_actions(actions).await;
+                    if served && remote_content && execution.is_ok() {
                         self.last_sync = Some(LastSync {
                             time_ms: now_ms(),
                             direction: "in",
                             peer: self.peer_name(&from).await,
                         });
+                        self.last_error = None;
+                    } else if let Err(error) = execution {
+                        self.last_error = Some(error.to_string());
+                    } else if served {
+                        self.last_error = Some("peer could not provide requested clipboard content; served local fallback".to_owned());
                     }
                 }
                 Message::Removal { device_id } => {
-                    let _ = self.roster.lock().await.remove(&device_id);
-                    self.connected.remove(&device_id);
+                    match self.roster.lock().await.remove(&device_id) {
+                        Ok(_) => {
+                            if let Err(error) = self.peer_handle.remove_peer(device_id).await {
+                                self.last_error = Some(error.to_string());
+                            } else {
+                                self.connected.remove(&device_id);
+                            }
+                        }
+                        Err(error) => self.last_error = Some(error.to_string()),
+                    }
                 }
                 Message::Ping | Message::Pong => {}
             },
@@ -362,21 +504,30 @@ impl Core {
             ControlRequest::Status => self.status_json().await,
             ControlRequest::Enable => {
                 let actions = self.engine.set_enabled(true);
-                self.execute_actions(actions, None).await;
-                json!({ "ok": true })
+                match self.execute_actions(actions).await {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                }
             }
             ControlRequest::Disable => {
                 let actions = self.engine.set_enabled(false);
-                self.execute_actions(actions, None).await;
-                json!({ "ok": true })
+                match self.execute_actions(actions).await {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(error) => json!({ "ok": false, "error": error.to_string() }),
+                }
             }
             ControlRequest::PairStart => self.start_pairing().await,
-            ControlRequest::PairJoin { device_id, code } => {
-                self.join_pairing(device_id, code).await
-            }
+            ControlRequest::PairJoin { .. } => unreachable!("pair join is dispatched as a task"),
             ControlRequest::Devices => self.devices_json().await,
             ControlRequest::Forget { device_id } => {
-                let _ = self.roster.lock().await.remove(&device_id);
+                if let Err(error) = self.roster.lock().await.remove(&device_id) {
+                    self.last_error = Some(error.to_string());
+                    return json!({ "ok": false, "error": error.to_string() });
+                }
+                if let Err(error) = self.peer_handle.remove_peer(device_id).await {
+                    self.last_error = Some(error.to_string());
+                    return json!({ "ok": false, "error": error.to_string() });
+                }
                 self.connected.remove(&device_id);
                 self.peer_handle
                     .broadcast(Message::Removal { device_id })
@@ -386,24 +537,36 @@ impl Core {
         }
     }
 
-    async fn execute_actions(&mut self, actions: Vec<Action>, _peer_context: Option<DeviceId>) {
+    async fn execute_actions(&mut self, actions: Vec<Action>) -> Result<()> {
         for action in actions {
             match action {
                 Action::Broadcast(msg) => self.peer_handle.broadcast(msg).await,
                 Action::PlacePromise => {
-                    let _ = self.backend_tx.send(BackendCmd::PlacePromise).await;
+                    self.backend_tx
+                        .send(BackendCmd::PlacePromise)
+                        .await
+                        .map_err(|_| anyhow!("clipboard backend unavailable"))?;
                 }
                 Action::ClearPromise => {
-                    let _ = self.backend_tx.send(BackendCmd::ClearPromise).await;
+                    self.backend_tx
+                        .send(BackendCmd::ClearPromise)
+                        .await
+                        .map_err(|_| anyhow!("clipboard backend unavailable"))?;
                 }
                 Action::Fetch { peer, seq } => {
-                    let _ = self.peer_handle.send_to(peer, Message::Fetch { seq }).await;
+                    self.peer_handle
+                        .send_to(peer, Message::Fetch { seq })
+                        .await?;
                 }
                 Action::ServePaste(content) => {
-                    let _ = self.backend_tx.send(BackendCmd::ServePaste(content)).await;
+                    self.backend_tx
+                        .send(BackendCmd::ServePaste(content))
+                        .await
+                        .map_err(|_| anyhow!("clipboard backend unavailable"))?;
                 }
             }
         }
+        Ok(())
     }
 
     async fn read_current(&self) -> Option<Vec<u8>> {
@@ -468,6 +631,7 @@ impl Core {
                     "id": hex::encode(id),
                     "name": paired.map(|p| p.name.clone()).or_else(|| discovered.map(|d| d.name.clone())).unwrap_or_else(|| hex::encode(&id[..4])),
                     "connected": connected.contains(&id),
+                    "paired": paired.is_some(),
                     "discovered": discovered.is_some(),
                     "pairing": discovered.map(|d| d.pairing).unwrap_or(false),
                 })
@@ -478,7 +642,9 @@ impl Core {
 
     async fn start_pairing(&mut self) -> Value {
         let code = generate_code();
+        let generation = self.next_pairing_generation();
         self.pairing = Some(PairingSession {
+            generation,
             code: code.clone(),
             deadline: tokio::time::Instant::now() + PAIRING_WINDOW,
             failed_attempts: 0,
@@ -491,39 +657,115 @@ impl Core {
         json!({ "ok": true, "code": code })
     }
 
-    async fn join_pairing(&mut self, device_id: DeviceId, code: String) -> Value {
+    async fn start_join_pairing(
+        &mut self,
+        device_id: DeviceId,
+        code: String,
+        reply: oneshot::Sender<Value>,
+    ) {
         let Some(peer) = self.discovered.get(&device_id).cloned() else {
-            return json!({ "ok": false, "error": "device not discovered" });
+            let _ = reply.send(json!({ "ok": false, "error": "device not discovered" }));
+            return;
         };
-        let result = async {
-            let mut stream = TcpStream::connect(peer.addr).await?;
-            use tokio::io::AsyncWriteExt;
-            stream.write_all(b"PAIR").await?;
-            let payload = self.pair_payload().await;
-            let remote = pair_join(stream, &code, payload).await?;
-            self.add_paired_payload(remote.clone()).await?;
-            self.peer_handle.add_peer_addr(device_id, peer.addr).await;
-            Ok::<_, anyhow::Error>(remote.name)
+        let generation = self.next_pairing_generation();
+        let deadline = tokio::time::Instant::now() + PAIR_OPERATION_TIMEOUT;
+        self.active_join = Some(PairingOperation {
+            generation,
+            deadline,
+        });
+        let payload = self.pair_payload().await;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let result = tokio::time::timeout(timeout, async {
+                let mut stream = TcpStream::connect(peer.addr).await?;
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(b"PAIR").await?;
+                Ok::<_, anyhow::Error>(pair_join(stream, &code, payload).await?)
+            })
+            .await
+            .map_err(|_| anyhow!("pairing operation timed out"))
+            .and_then(|result| result);
+            let _ = cmd_tx
+                .send(DaemonCommand::PairJoinFinished {
+                    generation,
+                    device_id,
+                    addr: peer.addr,
+                    result,
+                    reply,
+                })
+                .await;
+        });
+    }
+
+    async fn finish_join_pairing(
+        &mut self,
+        generation: u64,
+        device_id: DeviceId,
+        addr: SocketAddr,
+        result: Result<PairPayload>,
+    ) -> Value {
+        let now = tokio::time::Instant::now();
+        if self
+            .active_join
+            .as_ref()
+            .is_none_or(|operation| !operation.accepts_completion(generation, now))
+        {
+            return json!({ "ok": false, "error": "pairing operation was superseded or expired" });
         }
-        .await;
+        self.active_join = None;
         match result {
-            Ok(name) => json!({ "ok": true, "paired": name }),
+            Ok(remote) => match self.add_paired_payload(remote.clone()).await {
+                Ok(()) => {
+                    self.peer_handle.add_peer_addr(device_id, addr).await;
+                    json!({ "ok": true, "paired": remote.name })
+                }
+                Err(error) => json!({ "ok": false, "error": error.to_string() }),
+            },
             Err(err) => json!({ "ok": false, "error": err.to_string() }),
         }
     }
 
-    async fn handle_pairing_stream(&mut self, mut stream: TcpStream) {
+    async fn start_host_pairing(&mut self, mut stream: TcpStream) {
         self.expire_pairing_if_needed();
         let Some(session) = &self.pairing else {
             return;
         };
+        let generation = session.generation;
+        let deadline = session.deadline;
         let code = session.code.clone();
-        let mut marker = [0u8; 4];
-        if stream.read_exact(&mut marker).await.is_err() || &marker != b"PAIR" {
+        let payload = self.pair_payload().await;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let timeout = PAIR_OPERATION_TIMEOUT
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let result = tokio::time::timeout(timeout, async {
+                let mut marker = [0u8; 4];
+                stream.read_exact(&mut marker).await?;
+                if &marker != b"PAIR" {
+                    return Err(anyhow!("invalid pairing stream marker"));
+                }
+                Ok::<_, anyhow::Error>(pair_host(stream, &code, payload).await?)
+            })
+            .await
+            .map_err(|_| anyhow!("pairing operation timed out"))
+            .and_then(|result| result);
+            let _ = cmd_tx
+                .send(DaemonCommand::PairHostFinished { generation, result })
+                .await;
+        });
+    }
+
+    async fn finish_host_pairing(&mut self, generation: u64, result: Result<PairPayload>) {
+        let now = tokio::time::Instant::now();
+        if self
+            .pairing
+            .as_ref()
+            .is_none_or(|session| !session.accepts_completion(generation, now))
+        {
             return;
         }
-        let payload = self.pair_payload().await;
-        match pair_host(stream, &code, payload).await {
+        match result {
             Ok(remote) => {
                 if let Err(err) = self.add_paired_payload(remote).await {
                     self.last_error = Some(err.to_string());
@@ -565,7 +807,7 @@ impl Core {
         })?;
         for record in payload.roster {
             if record.device_id != self.identity.device_id() {
-                let _ = self.roster.lock().await.add(record);
+                self.roster.lock().await.add(record)?;
             }
         }
         if let Some(peer) = self.discovered.get(&device_id) {
@@ -586,6 +828,18 @@ impl Core {
                 let _ = discovery.set_pairing_mode(false);
             }
         }
+        if self
+            .active_join
+            .as_ref()
+            .is_some_and(|operation| tokio::time::Instant::now() >= operation.deadline)
+        {
+            self.active_join = None;
+        }
+    }
+
+    fn next_pairing_generation(&mut self) -> u64 {
+        self.next_pairing_generation = self.next_pairing_generation.wrapping_add(1);
+        self.next_pairing_generation
     }
 
     async fn peer_name(&self, id: &DeviceId) -> String {
@@ -628,20 +882,27 @@ fn spawn_pairing_bridge(
     })
 }
 
-async fn wait_for_socket(path: &Path) {
-    for _ in 0..50 {
-        if path.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+struct BackendChange {
+    actions: Vec<Action>,
+    size_error: Option<String>,
+}
+
+fn process_backend_change(engine: &mut Engine, content: Vec<u8>, now_ms: u64) -> BackendChange {
+    let size_error = clipsync_proto::validate_content_len(content.len())
+        .err()
+        .map(|error| error.to_string());
+    let actions = engine.on_local_copy(content, now_ms);
+    BackendChange {
+        actions,
+        size_error,
+    }
 }
 
 #[cfg(test)]
@@ -676,15 +937,91 @@ mod tests {
             .unwrap();
     }
 
-    async fn status(socket_path: &std::path::Path) -> serde_json::Value {
+    #[test]
+    fn pairing_session_ignores_late_old_success_and_failure() {
+        let now = tokio::time::Instant::now();
+        let current = PairingSession {
+            generation: 2,
+            code: "ABC234".into(),
+            deadline: now + Duration::from_secs(30),
+            failed_attempts: 0,
+        };
+
+        assert!(!current.accepts_completion(1, now), "late old success");
+        assert!(!current.accepts_completion(1, now), "late old failure");
+        assert!(current.accepts_completion(2, now));
+        assert!(!current.accepts_completion(2, current.deadline));
+    }
+
+    #[test]
+    fn control_listener_failure_is_a_fatal_core_command() {
+        let command = DaemonCommand::ControlFailed("listener stopped".into());
+        let error = command
+            .fatal_error()
+            .expect("control failure must be fatal");
+        assert!(error.to_string().contains("listener stopped"));
+    }
+
+    #[test]
+    fn oversized_backend_change_revokes_shareable_state_and_records_error() {
+        let mut engine = Engine::new([9; 32]);
+        engine.on_local_copy(b"old-shareable".to_vec(), 1000);
+        engine.on_remote_announce(
+            [5; 32],
+            AnnounceData {
+                seq: 7,
+                timestamp_ms: 2000,
+                content_hash: [1; 32],
+                size: 6,
+            },
+            Some(b"old-shareable".to_vec()),
+        );
+        engine.on_paste_request();
+
+        let change = process_backend_change(
+            &mut engine,
+            vec![0; clipsync_proto::MAX_CONTENT_BYTES + 1],
+            3000,
+        );
+
+        assert!(
+            change.actions.is_empty(),
+            "oversized bytes must not announce"
+        );
+        assert!(change
+            .size_error
+            .as_deref()
+            .is_some_and(|error| error.contains("exceeds maximum")));
+        assert_eq!(engine.current_announcement(), None);
+        assert_eq!(engine.pending_fetch_generation(), None);
+        assert_eq!(
+            engine.on_fetch(1),
+            Message::FetchReply {
+                seq: 2,
+                content: None
+            }
+        );
+    }
+
+    async fn control_request(
+        socket_path: &std::path::Path,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
         let stream = UnixStream::connect(socket_path).await.unwrap();
         let (read_half, mut write_half) = stream.into_split();
-        write_half.write_all(br#"{"cmd":"status"}"#).await.unwrap();
+        write_half
+            .write_all(serde_json::to_string(&request).unwrap().as_bytes())
+            .await
+            .unwrap();
         write_half.write_all(b"\n").await.unwrap();
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    async fn status(socket_path: &std::path::Path) -> serde_json::Value {
+        control_request(socket_path, json!({ "cmd": "status" })).await
     }
 
     async fn wait_connected(socket_path: &std::path::Path) {
@@ -753,5 +1090,91 @@ mod tests {
 
         daemon_a.shutdown().await;
         daemon_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forgetting_live_peer_revokes_fetch_and_reports_fallback_failure() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let cfg_a = config(&dir_a, "a");
+        let cfg_b = config(&dir_b, "b");
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        write_identity_and_roster(&cfg_a, &id_a, &id_b, "b");
+        write_identity_and_roster(&cfg_b, &id_b, &id_a, "a");
+        let (backend_a, handle_a) = FakeClipboard::new();
+        let (backend_b, handle_b) = FakeClipboard::new();
+        let daemon_a = DaemonBuilder::new(cfg_a.clone())
+            .backend(backend_a)
+            .no_mdns()
+            .run()
+            .await
+            .unwrap();
+        let daemon_b = DaemonBuilder::new(cfg_b.clone())
+            .backend(backend_b)
+            .no_mdns()
+            .run()
+            .await
+            .unwrap();
+        daemon_a
+            .add_peer_addr(daemon_b.device_id, ([127, 0, 0, 1], daemon_b.port).into())
+            .await;
+        daemon_b
+            .add_peer_addr(daemon_a.device_id, ([127, 0, 0, 1], daemon_a.port).into())
+            .await;
+        wait_connected(&cfg_b.socket_path).await;
+
+        handle_b.copy(b"fallback");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle_a.copy(b"remote-secret");
+        for _ in 0..100 {
+            if handle_b.has_promise() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle_b.has_promise());
+
+        let response = control_request(
+            &cfg_b.socket_path,
+            json!({ "cmd": "forget", "device_id": hex::encode(daemon_a.device_id) }),
+        )
+        .await;
+        assert_eq!(response["ok"], true);
+        assert_eq!(handle_b.paste().await, b"fallback");
+        let response = status(&cfg_b.socket_path).await;
+        assert_eq!(response["peers_connected"], 0);
+        assert!(response["last_sync"].is_null());
+        assert!(response["last_error"].is_string());
+
+        daemon_a.shutdown().await;
+        daemon_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn second_daemon_cannot_replace_active_control_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir, "owner");
+        let (first_backend, _first_handle) = FakeClipboard::new();
+        let first = DaemonBuilder::new(cfg.clone())
+            .backend(first_backend)
+            .no_mdns()
+            .run()
+            .await
+            .unwrap();
+        let (second_backend, _second_handle) = FakeClipboard::new();
+
+        let result = DaemonBuilder::new(cfg)
+            .backend(second_backend)
+            .no_mdns()
+            .run()
+            .await;
+        let Err(error) = result else {
+            panic!("second daemon unexpectedly replaced active owner")
+        };
+        assert!(error.to_string().contains("already active"));
+        assert_eq!(status(&dir.path().join("clipsync.sock")).await["ok"], true);
+
+        first.shutdown().await;
     }
 }

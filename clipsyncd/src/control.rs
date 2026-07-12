@@ -41,16 +41,42 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 pub async fn serve(socket_path: PathBuf, backend: ControlBackend) -> Result<()> {
+    let listener = bind_control_socket(&socket_path).await?;
+    serve_bound(listener, backend).await
+}
+
+pub async fn bind_control_socket(socket_path: &Path) -> Result<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("creating socket directory {}", parent.display()))?;
     }
-    remove_stale_socket(&socket_path).await?;
-    let listener = UnixListener::bind(&socket_path)
+    if socket_path.exists() {
+        match UnixStream::connect(socket_path).await {
+            Ok(_) => {
+                return Err(anyhow!(
+                    "control socket {} is already active",
+                    socket_path.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                remove_stale_socket(socket_path).await?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("probing existing control socket {}", socket_path.display())
+                })
+            }
+        }
+    }
+    let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding control socket {}", socket_path.display()))?;
-    set_socket_mode_0600(&socket_path)?;
+    set_socket_mode_0600(socket_path)?;
+    Ok(listener)
+}
 
+pub async fn serve_bound(listener: UnixListener, backend: ControlBackend) -> Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let requests = backend.requests.clone();
@@ -247,5 +273,18 @@ mod tests {
         reader.read_line(&mut second).await.unwrap();
         let second: serde_json::Value = serde_json::from_str(&second).unwrap();
         assert_eq!(second["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn binding_does_not_unlink_an_active_daemon_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clipsync.sock");
+        let first = bind_control_socket(&path).await.unwrap();
+
+        let error = bind_control_socket(&path).await.unwrap_err();
+
+        assert!(error.to_string().contains("already active"));
+        assert!(path.exists());
+        drop(first);
     }
 }

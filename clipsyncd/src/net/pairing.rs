@@ -31,6 +31,7 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 /// Number of characters in a generated pairing code.
 const CODE_LEN: usize = 6;
+const PAIR_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What each side of a pairing exchange sends the other, encrypted under the
 /// SPAKE2-derived key.
@@ -54,6 +55,8 @@ pub enum PairError {
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("pairing handshake timed out")]
+    Timeout,
 }
 
 /// Generate a 6-character pairing code drawn uniformly from
@@ -126,6 +129,25 @@ async fn recv_encrypted<S: AsyncRead + Unpin>(
 
 /// N — the new device that displayed the code — is the pairing HOST.
 pub async fn pair_host<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    code: &str,
+    my: PairPayload,
+) -> Result<PairPayload, PairError> {
+    pair_host_with_timeout(stream, code, my, PAIR_HANDSHAKE_TIMEOUT).await
+}
+
+pub async fn pair_host_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    code: &str,
+    my: PairPayload,
+    timeout: std::time::Duration,
+) -> Result<PairPayload, PairError> {
+    tokio::time::timeout(timeout, pair_host_exchange(stream, code, my))
+        .await
+        .map_err(|_| PairError::Timeout)?
+}
+
+async fn pair_host_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     code: &str,
     my: PairPayload,
@@ -148,6 +170,25 @@ pub async fn pair_host<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// E — the existing device where the user typed the code — is the JOINER.
 pub async fn pair_join<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    code: &str,
+    my: PairPayload,
+) -> Result<PairPayload, PairError> {
+    pair_join_with_timeout(stream, code, my, PAIR_HANDSHAKE_TIMEOUT).await
+}
+
+pub async fn pair_join_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    code: &str,
+    my: PairPayload,
+    timeout: std::time::Duration,
+) -> Result<PairPayload, PairError> {
+    tokio::time::timeout(timeout, pair_join_exchange(stream, code, my))
+        .await
+        .map_err(|_| PairError::Timeout)?
+}
+
+async fn pair_join_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     code: &str,
     my: PairPayload,
@@ -226,5 +267,25 @@ mod tests {
                 .chars()
                 .all(|ch| "ABCDEFGHJKMNPQRSTUVWXYZ23456789".contains(ch)));
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_pairing_handshake_is_bounded() {
+        let (_client, server) = tokio::io::duplex(64);
+        let payload = PairPayload {
+            name: "host".into(),
+            public_key: [1; 32],
+            roster: vec![],
+        };
+
+        let error = pair_host_with_timeout(
+            server,
+            "ABC234",
+            payload,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
     }
 }

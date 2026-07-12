@@ -3,7 +3,7 @@ Description=clip-sync clipboard daemon
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/.local/bin/clipsyncd
+ExecStart=/usr/local/bin/clipsyncd
 Restart=on-failure
 RestartSec=2
 

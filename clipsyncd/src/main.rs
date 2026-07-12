@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::Parser;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use clipsyncd::backend::FakeClipboard;
@@ -45,9 +45,18 @@ async fn async_main() -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let (backend, _fake_handle) = FakeClipboard::new();
 
-    let handle = DaemonBuilder::new(config).backend(backend).run().await?;
+    let mut handle = DaemonBuilder::new(config).backend(backend).run().await?;
     tracing::info!(port = handle.port, "listening");
-    tokio::signal::ctrl_c().await?;
+    let fatal_error = tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            None
+        }
+        failure = handle.wait_for_failure() => Some(failure),
+    };
     handle.shutdown().await;
+    if let Some(error) = fatal_error {
+        return Err(anyhow!(error));
+    }
     Ok(())
 }

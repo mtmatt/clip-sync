@@ -873,11 +873,12 @@ impl HelperMainState {
                     clear_all_pending_replies(&self.pending_reply);
                 }
                 Ok(HelperMainCommand::ReadCurrent(id)) => {
-                    if self
-                        .events
-                        .send(HelperEvent::Current(id, read_current(&self.pasteboard)))
-                        .is_err()
-                    {
+                    let content = if self.promise.is_some() {
+                        None
+                    } else {
+                        read_current(&self.pasteboard)
+                    };
+                    if self.events.send(HelperEvent::Current(id, content)).is_err() {
                         return Some(Err(anyhow::anyhow!(
                             "macOS pasteboard helper stdout writer stopped"
                         )));
@@ -981,6 +982,7 @@ fn read_current(pasteboard: &NSPasteboard) -> Option<Vec<u8>> {
     pasteboard
         .stringForType(pasteboard_string_type())
         .map(|content| content.to_string().into_bytes())
+        .filter(|content| clipsync_proto::validate_content_len(content.len()).is_ok())
 }
 
 fn pasteboard_string_type() -> &'static NSPasteboardType {

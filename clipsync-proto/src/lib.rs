@@ -1,7 +1,20 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_CONTENT_BYTES: usize = 16 * 1024 * 1024 - 1024;
 pub type DeviceId = [u8; 32];
+
+#[derive(Debug, thiserror::Error)]
+#[error("clipboard content exceeds maximum of {MAX_CONTENT_BYTES} bytes")]
+pub struct ContentTooLarge;
+
+pub fn validate_content_len(len: usize) -> Result<(), ContentTooLarge> {
+    if len <= MAX_CONTENT_BYTES {
+        Ok(())
+    } else {
+        Err(ContentTooLarge)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -82,5 +95,23 @@ mod tests {
         };
         // Pinned after first run (see Step 4). Guards wire compatibility forever after.
         assert_eq!(hex::encode(encode(&m)), GOLDEN_ANNOUNCE_HEX);
+    }
+
+    #[test]
+    fn maximum_content_fits_inside_bounded_transport_envelope() {
+        const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+        let at_limit = Message::FetchReply {
+            seq: u64::MAX,
+            content: Some(vec![0; MAX_CONTENT_BYTES]),
+        };
+        let over_limit = Message::FetchReply {
+            seq: u64::MAX,
+            content: Some(vec![0; MAX_CONTENT_BYTES + 1]),
+        };
+
+        assert!(encode(&at_limit).len() <= FRAME_LIMIT);
+        assert!(encode(&over_limit).len() <= FRAME_LIMIT);
+        assert!(validate_content_len(MAX_CONTENT_BYTES).is_ok());
+        assert!(validate_content_len(MAX_CONTENT_BYTES + 1).is_err());
     }
 }

@@ -6,8 +6,8 @@ Pull-on-paste LAN clipboard sync for macOS and Linux.
 
 ```bash
 cargo build --release --workspace
-install -m 0755 target/release/clipsyncd ~/.local/bin/clipsyncd
-install -m 0755 target/release/clipsync ~/.local/bin/clipsync
+sudo install -m 0755 target/release/clipsyncd /usr/local/bin/clipsyncd
+sudo install -m 0755 target/release/clipsync /usr/local/bin/clipsync
 clipsyncd
 clipsync pair
 clipsync devices

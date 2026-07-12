@@ -30,18 +30,21 @@ impl Roster {
     }
 
     pub fn add(&mut self, rec: PeerRecord) -> Result<()> {
-        // Upsert: remove existing with same device_id, then add
-        self.peers.retain(|p| p.device_id != rec.device_id);
-        self.peers.push(rec);
-        self.save()?;
+        let mut peers = self.peers.clone();
+        peers.retain(|p| p.device_id != rec.device_id);
+        peers.push(rec);
+        self.save(&peers)?;
+        self.peers = peers;
         Ok(())
     }
 
     pub fn remove(&mut self, id: &DeviceId) -> Result<bool> {
-        let initial_len = self.peers.len();
-        self.peers.retain(|p| &p.device_id != id);
-        let removed = self.peers.len() < initial_len;
-        self.save()?;
+        let mut peers = self.peers.clone();
+        let initial_len = peers.len();
+        peers.retain(|p| &p.device_id != id);
+        let removed = peers.len() < initial_len;
+        self.save(&peers)?;
+        self.peers = peers;
         Ok(removed)
     }
 
@@ -53,8 +56,12 @@ impl Roster {
         &self.peers
     }
 
-    fn save(&self) -> Result<()> {
-        let json = serde_json::to_string_pretty(&self.peers)?;
+    pub fn trusted_device_ids(&self) -> std::collections::HashSet<DeviceId> {
+        self.peers.iter().map(|peer| peer.device_id).collect()
+    }
+
+    fn save(&self, peers: &[PeerRecord]) -> Result<()> {
+        let json = serde_json::to_string_pretty(peers)?;
 
         // Write to a temp file first, then rename (crash-safe)
         let temp_path = self
@@ -92,5 +99,27 @@ mod tests {
         let mut r2 = r2;
         assert!(r2.remove(&[1; 32]).unwrap());
         assert!(r2.peers().is_empty());
+    }
+
+    #[test]
+    fn failed_remove_persistence_keeps_peer_in_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("roster-parent");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("known_peers.json");
+        let record = PeerRecord {
+            device_id: [7; 32],
+            name: "live".into(),
+            public_key: [8; 32],
+        };
+        let mut roster = Roster::load_or_empty(path.clone()).unwrap();
+        roster.add(record).unwrap();
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::fs::write(&parent, b"not a directory").unwrap();
+
+        assert!(roster.remove(&[7; 32]).is_err());
+        assert!(roster.get(&[7; 32]).is_some());
     }
 }

@@ -1,6 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -149,12 +150,16 @@ fn print_devices(response: Value) -> Result<()> {
         .get("devices")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("missing devices"))?;
-    println!("ID\tNAME\tCONNECTED\tDISCOVERED\tPAIRING");
+    println!("ID\tNAME\tPAIRED\tCONNECTED\tDISCOVERED\tPAIRING");
     for device in devices {
         println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             device.get("id").and_then(Value::as_str).unwrap_or(""),
             device.get("name").and_then(Value::as_str).unwrap_or(""),
+            device
+                .get("paired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             device
                 .get("connected")
                 .and_then(Value::as_bool)
@@ -173,7 +178,8 @@ fn print_devices(response: Value) -> Result<()> {
 }
 
 async fn pair(client: Client) -> Result<()> {
-    let before = device_count(&client).await.unwrap_or(0);
+    let before = client.request(json!({ "cmd": "devices" })).await?;
+    let paired_before = paired_device_ids(&before);
     let response = client.request(json!({ "cmd": "pair_start" })).await?;
     let code = response
         .get("code")
@@ -182,21 +188,36 @@ async fn pair(client: Client) -> Result<()> {
     println!("Pairing code: {code} (valid 2 minutes)");
     for _ in 0..120 {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        if device_count(&client).await.unwrap_or(before) > before {
-            println!("paired");
-            return Ok(());
+        if let Ok(devices) = client.request(json!({ "cmd": "devices" })).await {
+            if let Some(target) = newly_paired_target(&paired_before, &devices) {
+                println!("paired: {target}");
+                return Ok(());
+            }
         }
     }
     bail!("pairing timed out");
 }
 
-async fn device_count(client: &Client) -> Result<usize> {
-    let response = client.request(json!({ "cmd": "devices" })).await?;
-    Ok(response
+fn paired_device_ids(response: &Value) -> HashSet<String> {
+    response
         .get("devices")
         .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0))
+        .into_iter()
+        .flatten()
+        .filter(|device| device.get("paired").and_then(Value::as_bool) == Some(true))
+        .filter_map(|device| device.get("id").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn newly_paired_target<'a>(baseline: &HashSet<String>, response: &'a Value) -> Option<&'a str> {
+    response
+        .get("devices")?
+        .as_array()?
+        .iter()
+        .filter(|device| device.get("paired").and_then(Value::as_bool) == Some(true))
+        .filter_map(|device| device.get("id").and_then(Value::as_str))
+        .find(|id| !baseline.contains(*id))
 }
 
 async fn resolve_device_prefix(client: &Client, prefix: &str) -> Result<String> {
@@ -247,5 +268,30 @@ fn default_socket_path() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("clipsync.sock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_detects_target_transition_when_device_count_is_stable() {
+        let before = json!({
+            "devices": [
+                { "id": "target", "paired": false, "connected": false },
+                { "id": "existing", "paired": true, "connected": true }
+            ]
+        });
+        let after = json!({
+            "devices": [
+                { "id": "target", "paired": true, "connected": true },
+                { "id": "existing", "paired": true, "connected": true }
+            ]
+        });
+
+        let baseline = paired_device_ids(&before);
+        assert_eq!(newly_paired_target(&baseline, &before), None);
+        assert_eq!(newly_paired_target(&baseline, &after), Some("target"));
     }
 }

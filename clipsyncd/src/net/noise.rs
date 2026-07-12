@@ -1,8 +1,8 @@
 use crate::identity::Identity;
 use crate::net::frame::{read_frame, write_frame, MAX_FRAME};
-use crate::roster::Roster;
 use anyhow::{anyhow, Context, Result};
 use clipsync_proto::{decode, encode, DeviceId, Message};
+use std::collections::HashSet;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// The Noise protocol pattern used for the secure channel.
@@ -133,7 +133,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     id: &Identity,
-    roster: &Roster,
+    trusted_devices: &HashSet<DeviceId>,
 ) -> Result<(SecureChannel<S>, DeviceId)> {
     let secret = id.secret_bytes();
     let mut hs = snow::Builder::new(NOISE_PARAMS.parse()?)
@@ -155,7 +155,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         .ok_or_else(|| anyhow!("initiator did not present a static key"))?;
     let device_id: DeviceId = blake3::hash(remote_static).as_bytes().to_owned();
 
-    if roster.get(&device_id).is_none() {
+    if !trusted_devices.contains(&device_id) {
         return Err(anyhow!(
             "unknown initiator: device id not present in roster"
         ));
@@ -180,7 +180,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roster::PeerRecord;
+    use crate::roster::{PeerRecord, Roster};
 
     fn roster_with(id: &Identity) -> Roster {
         // `keep()` intentionally leaks the tempdir instead of cleaning it up
@@ -203,7 +203,7 @@ mod tests {
     async fn paired_devices_establish_channel_and_exchange_messages() {
         let a = Identity::generate();
         let b = Identity::generate();
-        let roster_b = roster_with(&a);
+        let roster_b = roster_with(&a).trusted_device_ids();
         let (sa, sb) = tokio::io::duplex(4096);
         let (ca, (mut cb, who)) =
             tokio::try_join!(connect(sa, &a, b.public()), accept(sb, &b, &roster_b)).unwrap();
@@ -217,8 +217,7 @@ mod tests {
     async fn unknown_initiator_is_rejected() {
         let stranger = Identity::generate();
         let b = Identity::generate();
-        let empty =
-            Roster::load_or_empty(tempfile::tempdir().unwrap().path().join("r.json")).unwrap();
+        let empty = HashSet::new();
         let (sa, sb) = tokio::io::duplex(4096);
         let (res_a, res_b) =
             tokio::join!(connect(sa, &stranger, b.public()), accept(sb, &b, &empty));
@@ -230,7 +229,7 @@ mod tests {
     async fn oversized_reassembled_message_is_rejected() {
         let a = Identity::generate();
         let b = Identity::generate();
-        let roster_b = roster_with(&a);
+        let roster_b = roster_with(&a).trusted_device_ids();
         let (sa, sb) = tokio::io::duplex(1 << 16);
         let (mut ca, (mut cb, _who)) =
             tokio::try_join!(connect(sa, &a, b.public()), accept(sb, &b, &roster_b)).unwrap();
@@ -261,7 +260,7 @@ mod tests {
     async fn large_fetch_reply_round_trips_via_chunking() {
         let a = Identity::generate();
         let b = Identity::generate();
-        let roster_b = roster_with(&a);
+        let roster_b = roster_with(&a).trusted_device_ids();
         let (sa, sb) = tokio::io::duplex(1 << 20);
         let (ca, (mut cb, _who)) =
             tokio::try_join!(connect(sa, &a, b.public()), accept(sb, &b, &roster_b)).unwrap();
@@ -275,5 +274,24 @@ mod tests {
         ca.send(&msg).await.unwrap();
         let received = cb.recv().await.unwrap();
         assert_eq!(received, msg);
+    }
+
+    #[tokio::test]
+    async fn maximum_clipboard_payload_round_trips_end_to_end() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let trusted = roster_with(&a).trusted_device_ids();
+        let (sa, sb) = tokio::io::duplex(1 << 20);
+        let (mut sender, (mut receiver, _)) =
+            tokio::try_join!(connect(sa, &a, b.public()), accept(sb, &b, &trusted)).unwrap();
+        let message = Message::FetchReply {
+            seq: 9,
+            content: Some(vec![0x5a; clipsync_proto::MAX_CONTENT_BYTES]),
+        };
+        let expected = message.clone();
+
+        let send = tokio::spawn(async move { sender.send(&message).await });
+        assert_eq!(receiver.recv().await.unwrap(), expected);
+        send.await.unwrap().unwrap();
     }
 }

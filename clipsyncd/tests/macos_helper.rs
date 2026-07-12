@@ -221,6 +221,11 @@ fn macos_helper_degrades_timed_out_paste() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut helper = HelperProcess::spawn();
+    helper.send(&HelperCommand::ReadCurrent(10));
+    assert!(matches!(
+        helper.next_event(Duration::from_secs(3)),
+        HelperEvent::Current(10, _)
+    ));
     helper.send(&HelperCommand::PlacePromise);
     thread::sleep(Duration::from_millis(250));
     let paste = Command::new("pbpaste")
@@ -245,4 +250,34 @@ fn macos_helper_degrades_timed_out_paste() {
     let output = wait_for_child(paste, Duration::from_secs(3));
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+#[ignore]
+fn macos_helper_two_announcements_do_not_materialize_owned_promise() {
+    let _guard = PASTEBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pbcopy(b"original-local-snapshot");
+    let mut helper = HelperProcess::spawn();
+
+    helper.send(&HelperCommand::PlacePromise);
+    thread::sleep(Duration::from_millis(250));
+    helper.send(&HelperCommand::ReadCurrent(8));
+    assert!(matches!(
+        helper.next_event(Duration::from_secs(1)),
+        HelperEvent::Current(8, None)
+    ));
+
+    helper.send(&HelperCommand::PlacePromise);
+    thread::sleep(Duration::from_millis(250));
+    helper.send(&HelperCommand::ReadCurrent(9));
+    assert!(matches!(
+        helper.next_event(Duration::from_secs(1)),
+        HelperEvent::Current(9, None)
+    ));
+    assert!(matches!(
+        helper.events.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
