@@ -1,0 +1,11 @@
+[Unit]
+Description=clip-sync clipboard daemon
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/clipsyncd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

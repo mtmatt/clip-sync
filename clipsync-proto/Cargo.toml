@@ -1,0 +1,12 @@
+[package]
+name = "clipsync-proto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
