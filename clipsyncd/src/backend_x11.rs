@@ -1646,10 +1646,12 @@ mod tests {
     use super::*;
     use crate::backend::{BackendCmd, BackendEvent, ClipboardBackend};
     use std::process::{Command, Stdio};
-    use std::sync::Mutex;
+    use tokio::sync::Mutex;
     use tokio::time::{timeout, Duration};
 
-    static X11_TEST_LOCK: Mutex<()> = Mutex::new(());
+    // Async-aware so the serialization guard can be held across the `.await`
+    // points in these end-to-end tests without tripping `await_holding_lock`.
+    static X11_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
     fn xclip_write(content: &[u8]) {
         let mut child = Command::new("xclip")
@@ -1673,9 +1675,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn x11_backend_serves_lazy_paste_and_observes_clipboard() {
-        let _guard = X11_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = X11_TEST_LOCK.lock().await;
         let backend = X11Backend::new().unwrap();
         let (cmds, mut events) = backend.start();
 
@@ -1767,9 +1767,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn x11_backend_serves_maximum_size_lazy_content() {
-        let _guard = X11_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = X11_TEST_LOCK.lock().await;
         let backend = X11Backend::new().unwrap();
         let (cmds, mut events) = backend.start();
         cmds.send(BackendCmd::PlacePromise).await.unwrap();
