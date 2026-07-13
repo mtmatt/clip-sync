@@ -29,6 +29,7 @@ pub struct DaemonBuilder<B = ()> {
     config: Config,
     backend: Option<B>,
     disable_mdns: bool,
+    fetch_budget: Duration,
 }
 
 impl DaemonBuilder<()> {
@@ -37,6 +38,7 @@ impl DaemonBuilder<()> {
             config,
             backend: None,
             disable_mdns: false,
+            fetch_budget: FETCH_BUDGET,
         }
     }
 }
@@ -47,11 +49,21 @@ impl<B> DaemonBuilder<B> {
             config: self.config,
             backend: Some(backend),
             disable_mdns: self.disable_mdns,
+            fetch_budget: self.fetch_budget,
         }
     }
 
     pub fn no_mdns(mut self) -> Self {
         self.disable_mdns = true;
+        self
+    }
+
+    /// Overrides the paste-fetch timeout. Production uses the default
+    /// [`FETCH_BUDGET`]; tests that transfer large payloads over a loaded CI
+    /// runner raise it so a legitimately slow fetch isn't mistaken for a dead
+    /// peer, and tests exercising the timeout itself lower it.
+    pub fn fetch_budget(mut self, budget: Duration) -> Self {
+        self.fetch_budget = budget;
         self
     }
 }
@@ -122,6 +134,7 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
             active_join: None,
             host_pairing_in_flight: false,
             next_pairing_generation: 0,
+            fetch_budget: self.fetch_budget,
         };
         let (fatal_tx, fatal_rx) = mpsc::channel(1);
         let core_task = tokio::spawn(async move {
@@ -272,6 +285,10 @@ struct Core {
     /// reports back and increments `failed_attempts`.
     host_pairing_in_flight: bool,
     next_pairing_generation: u64,
+    /// Wall-clock budget for a paste-triggered fetch before the daemon gives
+    /// up and serves local fallback content. Configurable so tests can widen
+    /// it (large transfers on slow CI) or narrow it (exercising the timeout).
+    fetch_budget: Duration,
 }
 
 impl Core {
@@ -369,8 +386,9 @@ impl Core {
                         .pending_fetch_generation()
                         .expect("Fetch action must have a generation");
                     let cmd_tx = self.cmd_tx.clone();
+                    let fetch_budget = self.fetch_budget;
                     tokio::spawn(async move {
-                        tokio::time::sleep(FETCH_BUDGET).await;
+                        tokio::time::sleep(fetch_budget).await;
                         let _ = cmd_tx.send(DaemonCommand::FetchTimeout(generation)).await;
                     });
                 }

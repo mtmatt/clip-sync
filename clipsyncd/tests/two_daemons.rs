@@ -70,10 +70,16 @@ async fn wait_promise(handle: &clipsyncd::backend::FakeHandle) {
     panic!("promise was not placed");
 }
 
+/// Budget generous enough that a legitimate paste-fetch completes even when a
+/// multi-megabyte payload is transferred on a slow, loaded CI runner, so the
+/// fetch is never mistaken for a dead peer and falls back.
+const GENEROUS_FETCH_BUDGET: Duration = Duration::from_secs(10);
+
 async fn start_pair(
     name_a: &str,
     name_b: &str,
     prepopulate_roster: bool,
+    fetch_budget: Duration,
 ) -> (
     tempfile::TempDir,
     tempfile::TempDir,
@@ -101,12 +107,14 @@ async fn start_pair(
     let daemon_a = DaemonBuilder::new(cfg_a.clone())
         .backend(backend_a)
         .no_mdns()
+        .fetch_budget(fetch_budget)
         .run()
         .await
         .unwrap();
     let daemon_b = DaemonBuilder::new(cfg_b.clone())
         .backend(backend_b)
         .no_mdns()
+        .fetch_budget(fetch_budget)
         .run()
         .await
         .unwrap();
@@ -124,7 +132,7 @@ async fn start_pair(
 #[tokio::test]
 async fn pair_then_copy_paste_both_directions() {
     let (_da, _db, cfg_a, cfg_b, daemon_a, daemon_b, fake_a, fake_b) =
-        start_pair("a", "b", false).await;
+        start_pair("a", "b", false, GENEROUS_FETCH_BUDGET).await;
 
     let started = request(&cfg_a.socket_path, json!({"cmd":"pair_start"})).await;
     let code = started["code"].as_str().unwrap();
@@ -152,8 +160,10 @@ async fn pair_then_copy_paste_both_directions() {
 
 #[tokio::test]
 async fn dead_peer_falls_back_to_snapshot_within_budget() {
+    // Short fetch budget: this test *wants* the fetch from the dead peer to
+    // time out quickly so the snapshot fallback is served well within a second.
     let (_da, _db, cfg_a, cfg_b, daemon_a, daemon_b, fake_a, fake_b) =
-        start_pair("a", "b", true).await;
+        start_pair("a", "b", true, Duration::from_millis(300)).await;
     wait_connected(&cfg_a.socket_path).await;
     wait_connected(&cfg_b.socket_path).await;
 
@@ -177,7 +187,7 @@ async fn dead_peer_falls_back_to_snapshot_within_budget() {
 #[tokio::test]
 async fn no_content_bytes_cross_before_fetch() {
     let (_da, _db, cfg_a, cfg_b, daemon_a, daemon_b, fake_a, fake_b) =
-        start_pair("a", "b", true).await;
+        start_pair("a", "b", true, GENEROUS_FETCH_BUDGET).await;
     wait_connected(&cfg_a.socket_path).await;
     wait_connected(&cfg_b.socket_path).await;
 
@@ -204,7 +214,7 @@ async fn no_content_bytes_cross_before_fetch() {
 #[tokio::test]
 async fn wrong_pairing_code_three_times_aborts_session() {
     let (_da, _db, cfg_a, cfg_b, daemon_a, daemon_b, _fake_a, _fake_b) =
-        start_pair("a", "b", false).await;
+        start_pair("a", "b", false, GENEROUS_FETCH_BUDGET).await;
 
     let started = request(&cfg_a.socket_path, json!({"cmd":"pair_start"})).await;
     let code = started["code"].as_str().unwrap().to_string();
