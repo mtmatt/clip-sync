@@ -69,7 +69,7 @@ fn default_device_name() -> String {
 
 fn apply_simple_config(cfg: &mut Config, contents: &str) {
     for line in contents.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
+        let line = strip_comment(line).trim();
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -91,4 +91,19 @@ fn apply_simple_config(cfg: &mut Config, contents: &str) {
 
 fn escape_config_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Strips a trailing `#` comment, but only when the `#` is outside a
+/// double-quoted span, so a value such as `data_dir = "/home/u/proj#1"` keeps
+/// its `#` instead of being silently truncated.
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }

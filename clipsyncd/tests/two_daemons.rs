@@ -158,6 +158,11 @@ async fn dead_peer_falls_back_to_snapshot_within_budget() {
     wait_connected(&cfg_b.socket_path).await;
 
     fake_b.copy(b"snapshot");
+    // Ensure A's copy is strictly newer than B's: announce disposition
+    // tie-breaks equal millisecond timestamps by device id, so without a gap
+    // B ignores A's announce ~half the time (whenever A's id sorts lower) and
+    // never places the promise this test is waiting on.
+    tokio::time::sleep(Duration::from_millis(5)).await;
     fake_a.copy(b"remote");
     wait_promise(&fake_b).await;
     daemon_a.shutdown().await;

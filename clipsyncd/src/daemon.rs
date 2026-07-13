@@ -23,6 +23,7 @@ const FETCH_BUDGET: Duration = Duration::from_millis(300);
 const PAIRING_WINDOW: Duration = Duration::from_secs(120);
 const MAX_PAIRING_FAILURES: u8 = 3;
 const PAIR_OPERATION_TIMEOUT: Duration = Duration::from_secs(6);
+const BACKEND_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct DaemonBuilder<B = ()> {
     config: Config,
@@ -119,6 +120,7 @@ impl<B: ClipboardBackend> DaemonBuilder<B> {
             last_error: None,
             pairing: None,
             active_join: None,
+            host_pairing_in_flight: false,
             next_pairing_generation: 0,
         };
         let (fatal_tx, fatal_rx) = mpsc::channel(1);
@@ -263,6 +265,12 @@ struct Core {
     last_error: Option<String>,
     pairing: Option<PairingSession>,
     active_join: Option<PairingOperation>,
+    /// True while a host-side pairing attempt is running. Because each inbound
+    /// `PAIR` connection spawns its own task sharing the session code, without
+    /// this guard an attacker could open many connections at once and run far
+    /// more than `MAX_PAIRING_FAILURES` concurrent guesses before any of them
+    /// reports back and increments `failed_attempts`.
+    host_pairing_in_flight: bool,
     next_pairing_generation: u64,
 }
 
@@ -459,6 +467,13 @@ impl Core {
                     }
                 }
                 Message::Removal { device_id } => {
+                    // A removal notice is only authoritative for the peer that
+                    // sent it: a device announcing its own departure. Ignore
+                    // any attempt to evict a third party, or an authenticated
+                    // peer could forget/disconnect unrelated trusted devices.
+                    if device_id != from {
+                        return;
+                    }
                     match self.roster.lock().await.remove(&device_id) {
                         Ok(_) => {
                             if let Err(error) = self.peer_handle.remove_peer(device_id).await {
@@ -579,7 +594,13 @@ impl Core {
         {
             return None;
         }
-        rx.await.unwrap_or(None)
+        // Bound the wait: this runs inline in the Core event loop, so a wedged
+        // or slow clipboard backend must not stall peer/control/discovery
+        // processing indefinitely. Fall back to no snapshot on timeout.
+        match tokio::time::timeout(BACKEND_READ_TIMEOUT, rx).await {
+            Ok(result) => result.unwrap_or(None),
+            Err(_) => None,
+        }
     }
 
     async fn add_peer_addr(&mut self, id: DeviceId, addr: SocketAddr) {
@@ -731,10 +752,19 @@ impl Core {
         let Some(session) = &self.pairing else {
             return;
         };
+        // Only one host attempt may run at a time; otherwise concurrent inbound
+        // connections would each get an independent SPAKE2 guess, defeating the
+        // `MAX_PAIRING_FAILURES` brute-force bound. The flag is cleared in
+        // `finish_host_pairing`, which the spawned task always reaches (it
+        // sends `PairHostFinished` on success, failure, and timeout).
+        if self.host_pairing_in_flight {
+            return;
+        }
         let generation = session.generation;
         let deadline = session.deadline;
         let code = session.code.clone();
         let payload = self.pair_payload().await;
+        self.host_pairing_in_flight = true;
         let cmd_tx = self.cmd_tx.clone();
         tokio::spawn(async move {
             let timeout = PAIR_OPERATION_TIMEOUT
@@ -757,6 +787,9 @@ impl Core {
     }
 
     async fn finish_host_pairing(&mut self, generation: u64, result: Result<PairPayload>) {
+        // The single in-flight host task has reported back; free the slot so a
+        // later attempt in this pairing window can run.
+        self.host_pairing_in_flight = false;
         let now = tokio::time::Instant::now();
         if self
             .pairing
@@ -800,16 +833,25 @@ impl Core {
 
     async fn add_paired_payload(&mut self, payload: PairPayload) -> Result<()> {
         let device_id = blake3::hash(&payload.public_key).as_bytes().to_owned();
-        self.roster.lock().await.add(PeerRecord {
+        let self_id = self.identity.device_id();
+        let mut records = vec![PeerRecord {
             device_id,
             name: payload.name,
             public_key: payload.public_key,
-        })?;
+        }];
+        // Only import forwarded records whose id actually derives from their
+        // key; a paired peer must not be able to inject roster entries with a
+        // spoofed (device_id, public_key) pairing. Also drop any entry for
+        // ourselves.
         for record in payload.roster {
-            if record.device_id != self.identity.device_id() {
-                self.roster.lock().await.add(record)?;
+            let expected = blake3::hash(&record.public_key).as_bytes().to_owned();
+            if record.device_id == expected && record.device_id != self_id {
+                records.push(record);
             }
         }
+        // One clone + one file write regardless of how many records the peer
+        // forwarded, rather than a full rewrite per record.
+        self.roster.lock().await.add_many(records)?;
         if let Some(peer) = self.discovered.get(&device_id) {
             self.peer_handle.add_peer_addr(device_id, peer.addr).await;
         }

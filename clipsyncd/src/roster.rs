@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clipsync_proto::DeviceId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -18,8 +18,14 @@ pub struct Roster {
 impl Roster {
     pub fn load_or_empty(path: PathBuf) -> Result<Self> {
         if path.exists() {
-            let contents = std::fs::read_to_string(&path)?;
-            let peers = serde_json::from_str(&contents)?;
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading roster {}", path.display()))?;
+            let peers = serde_json::from_str(&contents).with_context(|| {
+                format!(
+                    "roster {} is corrupt; move it aside to start fresh (re-pairing devices)",
+                    path.display()
+                )
+            })?;
             Ok(Roster { path, peers })
         } else {
             Ok(Roster {
@@ -30,9 +36,17 @@ impl Roster {
     }
 
     pub fn add(&mut self, rec: PeerRecord) -> Result<()> {
+        self.add_many(std::iter::once(rec))
+    }
+
+    /// Upserts several records with a single clone and a single persist,
+    /// instead of O(N) full-file rewrites when adding N records at once.
+    pub fn add_many(&mut self, records: impl IntoIterator<Item = PeerRecord>) -> Result<()> {
         let mut peers = self.peers.clone();
-        peers.retain(|p| p.device_id != rec.device_id);
-        peers.push(rec);
+        for rec in records {
+            peers.retain(|p| p.device_id != rec.device_id);
+            peers.push(rec);
+        }
         self.save(&peers)?;
         self.peers = peers;
         Ok(())

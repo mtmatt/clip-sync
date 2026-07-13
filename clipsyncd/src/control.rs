@@ -2,9 +2,15 @@ use anyhow::{anyhow, Context, Result};
 use clipsync_proto::DeviceId;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
+
+/// Upper bound on the bytes a single control connection may send before it is
+/// dropped. Requests are small one-line JSON objects; this only exists so a
+/// misbehaving local client can't stream unbounded bytes with no newline and
+/// grow the daemon's per-line buffer until it is OOM-killed.
+const MAX_CONTROL_BYTES: u64 = 64 * 1024;
 
 pub struct ControlBackend {
     pub requests: mpsc::Sender<(ControlRequest, oneshot::Sender<Value>)>,
@@ -111,7 +117,7 @@ async fn handle_connection(
     backend: mpsc::Sender<(ControlRequest, oneshot::Sender<Value>)>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
+    let mut lines = BufReader::new(read_half.take(MAX_CONTROL_BYTES)).lines();
     while let Some(line) = lines.next_line().await? {
         let response = match parse_request(&line) {
             Ok(req) => forward_request(req, &backend).await,

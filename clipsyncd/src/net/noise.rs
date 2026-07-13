@@ -31,9 +31,16 @@ pub struct SecureChannel<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> SecureChannel<S> {
     /// Encode, chunk, encrypt, and frame a single [`Message`].
     pub async fn send(&mut self, m: &Message) -> Result<()> {
-        let payload = encode(m);
+        self.send_encoded(&encode(m)).await
+    }
+
+    /// Frames and sends an already-encoded message. Callers that need the
+    /// payload length up front (for byte accounting or a size-scaled write
+    /// timeout) encode once and pass the bytes here, avoiding a second
+    /// serialization of what can be a multi-megabyte clipboard payload.
+    pub async fn send_encoded(&mut self, payload: &[u8]) -> Result<()> {
         let chunks: Vec<&[u8]> = if payload.is_empty() {
-            vec![&payload[..]]
+            vec![payload]
         } else {
             payload.chunks(CHUNK_SIZE).collect()
         };

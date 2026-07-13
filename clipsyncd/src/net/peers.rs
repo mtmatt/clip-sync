@@ -596,13 +596,22 @@ where
         .map_err(|_| anyhow!("Noise accept handshake timed out"))?
 }
 
-async fn bounded_transport_write<F>(write: F) -> Result<()>
+async fn bounded_transport_write<F>(timeout: Duration, write: F) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    tokio::time::timeout(TRANSPORT_WRITE_TIMEOUT, write)
+    tokio::time::timeout(timeout, write)
         .await
         .map_err(|_| anyhow!("transport write timed out"))?
+}
+
+/// Per-message write deadline: the base latency budget plus an allowance that
+/// scales with the payload size, so a multi-megabyte clipboard transfer isn't
+/// torn down mid-flight on a normal (non-loopback) link, while a genuinely
+/// wedged socket still fails in bounded time. The allowance is ~1 MiB/s, so a
+/// full `MAX_CONTENT_BYTES` payload gets roughly a 16 s ceiling.
+fn transport_write_timeout(payload_len: usize) -> Duration {
+    TRANSPORT_WRITE_TIMEOUT + Duration::from_millis((payload_len / 1024) as u64)
 }
 
 /// Peeks (without consuming) up to the first 4 bytes of `stream`, retrying
@@ -669,8 +678,13 @@ async fn run_connection<S>(
             maybe_msg = outbound_rx.recv() => {
                 match maybe_msg {
                     Some(outbound) => {
-                        let payload_len = clipsync_proto::encode(&outbound.message).len() as u64;
-                        match bounded_transport_write(channel.send(&outbound.message)).await {
+                        // Encode once here: the byte counter needs the length,
+                        // the size-scaled write timeout needs it too, and
+                        // `send_encoded` reuses these same bytes for framing.
+                        let payload = clipsync_proto::encode(&outbound.message);
+                        let payload_len = payload.len() as u64;
+                        let timeout = transport_write_timeout(payload.len());
+                        match bounded_transport_write(timeout, channel.send_encoded(&payload)).await {
                             Ok(()) => {
                                 bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
                                 last_traffic = Instant::now();
@@ -696,7 +710,7 @@ async fn run_connection<S>(
                 match recv_result {
                     Ok(Message::Ping) => {
                         last_recv = Instant::now();
-                        if bounded_transport_write(channel.send(&Message::Pong)).await.is_err() {
+                        if bounded_transport_write(TRANSPORT_WRITE_TIMEOUT, channel.send(&Message::Pong)).await.is_err() {
                             break;
                         }
                         bytes_sent.fetch_add(
@@ -733,7 +747,7 @@ async fn run_connection<S>(
                 break;
             }
             _ = tokio::time::sleep_until(ping_at) => {
-                if bounded_transport_write(channel.send(&Message::Ping)).await.is_err() {
+                if bounded_transport_write(TRANSPORT_WRITE_TIMEOUT, channel.send(&Message::Ping)).await.is_err() {
                     break;
                 }
                 bytes_sent.fetch_add(
@@ -1246,7 +1260,11 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_keepalive_write_returns_to_liveness_loop() {
-        let result = bounded_transport_write(std::future::pending::<Result<()>>()).await;
+        let result = bounded_transport_write(
+            TRANSPORT_WRITE_TIMEOUT,
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
         assert!(result.unwrap_err().to_string().contains("timed out"));
     }
 
